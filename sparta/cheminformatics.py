@@ -530,6 +530,132 @@ def add_ase_coords_to_mol(atoms: Atoms, mol: Chem.Mol) -> Chem.Mol:
     return mol
 
 
+CHAIR_MAX_THETA = 30.0  # Cremer-Pople theta (deg) above which a ring is a boat or twist
+
+
+def saturated_six_rings(mol: Chem.Mol) -> List[Tuple[int, ...]]:
+    """Return C/N/O six-membered rings with only single, unshared ring bonds and sp3 carbons."""
+    Chem.FastFindRings(mol)
+    info = mol.GetRingInfo()
+    rings = []
+    for atoms, bonds in zip(info.AtomRings(), info.BondRings()):
+        if len(atoms) != 6 or any(info.NumBondRings(b) > 1 for b in bonds):
+            continue
+        if any(mol.GetBondWithIdx(b).GetBondType() != Chem.BondType.SINGLE for b in bonds):
+            continue
+        ring_atoms = [mol.GetAtomWithIdx(i) for i in atoms]
+        if all(a.GetSymbol() in "CNO" for a in ring_atoms) and all(
+            a.GetSymbol() != "C" or a.GetDegree() == 4 for a in ring_atoms
+        ):
+            rings.append(tuple(atoms))
+    return rings
+
+
+def ring_pucker_theta(ring_coords: np.ndarray) -> float:
+    """Cremer-Pople theta of a six-membered ring, folded to 0-90 deg (0 = chair)."""
+    points = ring_coords - ring_coords.mean(axis=0)
+    j = np.arange(6)
+    normal = np.cross((points * np.sin(2 * np.pi * j / 6)[:, None]).sum(0),
+                      (points * np.cos(2 * np.pi * j / 6)[:, None]).sum(0))
+    z = points @ (normal / np.linalg.norm(normal))
+    q3 = (z * (-1.0) ** j).sum() / np.sqrt(6)
+    q2 = np.hypot((z * np.cos(4 * np.pi * j / 6)).sum(), (z * np.sin(4 * np.pi * j / 6)).sum()) / np.sqrt(3)
+    theta = math.degrees(math.atan2(q2, q3))
+    return min(theta, 180.0 - theta)
+
+
+def chair_templates(mol: Chem.Mol, ring: Tuple[int, ...]) -> Tuple[List[int], List[np.ndarray]]:
+    """
+    Embed chair conformers of a ring with its first-shell neighbors, heavy
+    neighbors capped as carbon. Returns the molecule indices of the fragment
+    atoms and one coordinate array per distinct chair.
+    """
+    fragment, members = Chem.RWMol(), []
+    index = {}
+    for i in ring:
+        atom = Chem.Atom(mol.GetAtomWithIdx(i).GetSymbol())
+        atom.SetNoImplicit(True)
+        index[i] = fragment.AddAtom(atom)
+        members.append(i)
+    for k in range(6):
+        fragment.AddBond(index[ring[k]], index[ring[(k + 1) % 6]], Chem.BondType.SINGLE)
+    for i in ring:
+        for neighbor in mol.GetAtomWithIdx(i).GetNeighbors():
+            j = neighbor.GetIdx()
+            if j not in index:
+                index[j] = fragment.AddAtom(Chem.Atom("H" if neighbor.GetSymbol() == "H" else "C"))
+                members.append(j)
+                fragment.AddBond(index[i], index[j], Chem.BondType.SINGLE)
+            elif j not in ring:
+                fragment.AddBond(index[i], index[j], Chem.BondType.SINGLE)
+    for i in ring:
+        atom = fragment.GetAtomWithIdx(index[i])
+        valence = {"N": 3, "O": 2}.get(atom.GetSymbol())
+        if valence is not None and atom.GetDegree() > valence:
+            atom.SetFormalCharge(atom.GetDegree() - valence)
+    fragment = fragment.GetMol()
+    try:
+        Chem.SanitizeMol(fragment)
+    except Exception:
+        return members, []
+    fragment = Chem.AddHs(fragment)
+    params = rdDistGeom.ETKDGv3()
+    params.randomSeed = 11
+    ids = list(AllChem.EmbedMultipleConfs(fragment, 30, params))
+    if ids:
+        AllChem.UFFOptimizeMoleculeConfs(fragment, maxIters=2000)
+    chairs = []
+    for cid in ids:
+        xyz = fragment.GetConformer(cid).GetPositions()[: len(members)]
+        if ring_pucker_theta(xyz[:6]) < CHAIR_MAX_THETA / 2:
+            chairs.append(xyz)
+    return members, chairs
+
+
+def chair_rings(
+    mol: Chem.Mol,
+    coords: np.ndarray,
+    templates: Dict[Tuple[int, ...], Tuple[List[int], List[np.ndarray]]],
+) -> Tuple[np.ndarray, bool]:
+    """
+    Rebuild every non-chair ring in ``templates`` as the chair that best fits
+    its heavy attachment atoms. Ring atoms and their hydrogens move; every
+    other atom keeps its position. Returns the coordinates and whether any
+    ring changed.
+    """
+    coords = coords.copy()
+    changed = False
+    for ring, (members, chairs) in templates.items():
+        if not chairs or ring_pucker_theta(coords[list(ring)]) <= CHAIR_MAX_THETA:
+            continue
+        anchors = [m for m in members[6:] if mol.GetAtomWithIdx(m).GetSymbol() != "H"]
+        fit = list(ring) + anchors
+        weights = np.array([1.0] * 6 + [10.0] * len(anchors))
+        rows = [members.index(m) for m in fit]
+        best = None
+        for chair in chairs:
+            placed = _weighted_superpose(chair, chair[rows], coords[fit], weights)
+            error = float(np.sum(weights * np.sum((placed[rows] - coords[fit]) ** 2, axis=1)))
+            if best is None or error < best[0]:
+                best = (error, placed)
+        for k, m in enumerate(members):
+            if k < 6 or mol.GetAtomWithIdx(m).GetSymbol() == "H":
+                coords[m] = best[1][k]
+        changed = True
+    return coords, changed
+
+
+def _weighted_superpose(
+    points: np.ndarray, mobile: np.ndarray, target: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Apply the weighted Kabsch transform taking ``mobile`` onto ``target`` to ``points``."""
+    w = weights[:, None] / weights.sum()
+    mobile_center, target_center = (mobile * w).sum(0), (target * w).sum(0)
+    u, _, vt = np.linalg.svd(((mobile - mobile_center) * w).T @ (target - target_center))
+    rotation = u @ np.diag([1.0, 1.0, np.sign(np.linalg.det(u @ vt))]) @ vt
+    return (points - mobile_center) @ rotation + target_center
+
+
 def kabsch_align(mobile_coords: np.ndarray, target_coords: np.ndarray) -> np.ndarray:
     """
     Align mobile_coords to target_coords using the Kabsch algorithm.

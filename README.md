@@ -227,7 +227,10 @@ barrier = sparta_barrier(rxn, calculator=XTBCalculation())
 
 ### Reproducing the published results
 
-The defaults of `run_sparta` are the published settings. Stated explicitly:
+The defaults of `run_sparta` are the published settings. Since 0.3.0, boat and
+twist saturated six-membered rings are rebuilt as chairs during initial
+generation; install `sparta-chem==0.2.0` to reproduce the published conformers
+exactly. Stated explicitly:
 
 ```python
 from sparta import Reaction, XTBCalculation, run_sparta

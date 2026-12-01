@@ -4,7 +4,8 @@ ETKDG-based bounds matrix modification and distance geometry conformer generatio
 For each pair of reactant/product conformers:
 1. Modify the RDKit bounds matrix to incorporate stretched bond targets for
    bonds that change between reactant and product.
-2. Embed multiple conformers using EmbedMultipleConfs with the modified matrix.
+2. Embed multiple conformers using EmbedMultipleConfs with the modified matrix,
+   rebuilding boat or twist saturated six-membered rings as chairs.
 3. For each reactant conformer, transform it to approximate product geometry
    (via force_propagation.transform_mol) and then relax it to satisfy the
    product bounds matrix (via dg_optimizer).
@@ -17,7 +18,7 @@ import numpy as np
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdDistGeom
 
-from sparta.cheminformatics import add_more_coords_to_mol
+from sparta.cheminformatics import add_more_coords_to_mol, chair_rings, chair_templates, saturated_six_rings
 from sparta.initial_generation.dg_optimizer import optimize_to_bounds_matrix_and_rmsd
 from sparta.iterative_alignment.force_propagation import BOND_BREAK_TOLERANCE, transform_mol
 
@@ -144,6 +145,20 @@ def _generate_reaction_conformers_single(
         raise ValueError("Could not embed reactant molecule with the given constraints.")
 
     reac_conf_ids = [conf.GetId() for conf in reactant_mol.GetConformers()]
+    if getattr(reaction, "chair_templates", None) is None:
+        reaction.chair_templates = tuple(
+            {ring: chair_templates(mol, ring) for ring in saturated_six_rings(mol)}
+            for mol in (reaction.reactant_mol, reaction.product_mol)
+        )
+    templates, product_templates = reaction.chair_templates
+    for conf in reactant_mol.GetConformers():
+        coords, changed = chair_rings(reactant_mol, conf.GetPositions(), templates)
+        if changed:
+            coords = optimize_to_bounds_matrix_and_rmsd(
+                coords, reactant_bm, coords, max_iter=500, weight_rmsd=0.5
+            )
+            for i, xyz in enumerate(coords):
+                conf.SetAtomPosition(i, xyz.tolist())
 
     # Embed a single reference product conformer for coordinate transformation
     product_mol.RemoveAllConformers()
@@ -170,6 +185,11 @@ def _generate_reaction_conformers_single(
             weight_rmsd=0.05,
             verbose=False,
         )
+        final_product_coords, changed = chair_rings(product_mol, final_product_coords, product_templates)
+        if changed:
+            final_product_coords = optimize_to_bounds_matrix_and_rmsd(
+                final_product_coords, product_bm, final_product_coords, max_iter=500, weight_rmsd=0.5
+            )
         if _bond_bound_violation(final_product_coords, product_bm, product_bonds) > BOND_BREAK_TOLERANCE:
             continue
         product_mol = add_more_coords_to_mol(final_product_coords, product_mol)
