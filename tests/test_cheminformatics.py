@@ -370,3 +370,53 @@ class TestGenerateConformer:
         _, coords_a = cheminformatics.get_coords_conformer(mol_a)
         _, coords_b = cheminformatics.get_coords_conformer(mol_b)
         np.testing.assert_allclose(coords_a, coords_b, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# chair rings
+# ---------------------------------------------------------------------------
+
+def _non_chair_methylcyclohexane():
+    """Methylcyclohexane embedded by plain distance geometry until a ring is non-chair."""
+    from rdkit.Chem import rdDistGeom
+    mol = Chem.AddHs(Chem.MolFromSmiles("CC1CCCCC1"))
+    params = rdDistGeom.EmbedParameters()
+    params.useRandomCoords = True
+    params.randomSeed = 3
+    ids = AllChem.EmbedMultipleConfs(mol, 30, params)
+    ring = cheminformatics.saturated_six_rings(mol)[0]
+    for cid in ids:
+        coords = mol.GetConformer(cid).GetPositions()
+        if cheminformatics.ring_pucker_theta(coords[list(ring)]) > 60:
+            return mol, ring, coords
+    pytest.skip("no non-chair conformer embedded")
+
+
+class TestChairRings:
+    def test_saturated_six_rings_skips_aromatic_and_fused(self):
+        assert len(cheminformatics.saturated_six_rings(Chem.AddHs(Chem.MolFromSmiles("C1CCNCC1")))) == 1
+        assert cheminformatics.saturated_six_rings(Chem.AddHs(Chem.MolFromSmiles("c1ccccc1"))) == []
+        assert cheminformatics.saturated_six_rings(Chem.AddHs(Chem.MolFromSmiles("C1CCC2CCCCC2C1"))) == []
+
+    def test_etkdg_cyclohexane_is_chair(self):
+        mol = _embed(Chem.AddHs(Chem.MolFromSmiles("C1CCCCC1")))
+        AllChem.UFFOptimizeMolecule(mol)
+        ring = cheminformatics.saturated_six_rings(mol)[0]
+        assert cheminformatics.ring_pucker_theta(mol.GetConformer().GetPositions()[list(ring)]) < 15
+
+    def test_chair_rings_repairs_non_chair_and_keeps_substituent(self):
+        mol, ring, coords = _non_chair_methylcyclohexane()
+        templates = {ring: cheminformatics.chair_templates(mol, ring)}
+        repaired, changed = cheminformatics.chair_rings(mol, coords, templates)
+        assert changed
+        assert cheminformatics.ring_pucker_theta(repaired[list(ring)]) < 15
+        assert np.allclose(repaired[0], coords[0])
+        assert np.linalg.norm(repaired[1] - repaired[0]) == pytest.approx(np.linalg.norm(coords[1] - coords[0]), abs=0.3)
+
+    def test_chair_rings_leaves_chairs_unchanged(self):
+        mol = _embed(Chem.AddHs(Chem.MolFromSmiles("CC1CCCCC1")))
+        AllChem.UFFOptimizeMolecule(mol)
+        coords = mol.GetConformer().GetPositions()
+        ring = cheminformatics.saturated_six_rings(mol)[0]
+        repaired, changed = cheminformatics.chair_rings(mol, coords, {ring: cheminformatics.chair_templates(mol, ring)})
+        assert not changed and np.allclose(repaired, coords)
