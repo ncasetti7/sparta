@@ -420,3 +420,22 @@ class TestChairRings:
         ring = cheminformatics.saturated_six_rings(mol)[0]
         repaired, changed = cheminformatics.chair_rings(mol, coords, {ring: cheminformatics.chair_templates(mol, ring)})
         assert not changed and np.allclose(repaired, coords)
+
+    def test_chair_rings_keeps_ring_stereocentres(self):
+        from rdkit.Chem import rdDistGeom
+        mol = Chem.AddHs(Chem.MolFromSmiles("C[C@H]1CCC[C@@H](O)C1"))
+        params = rdDistGeom.EmbedParameters()
+        params.useRandomCoords = True
+        params.randomSeed = 7
+        ids = AllChem.EmbedMultipleConfs(mol, 60, params)
+        ring = cheminformatics.saturated_six_rings(mol)[0]
+        templates = {ring: cheminformatics.chair_templates(mol, ring)}
+        centers = cheminformatics.stereo_centers(mol)
+        assert len(centers) == 2
+        repaired = 0
+        for cid in ids:
+            coords = mol.GetConformer(cid).GetPositions()
+            fixed, changed = cheminformatics.chair_rings(mol, coords, templates)
+            repaired += changed
+            assert cheminformatics.volume_signs(fixed, centers) == cheminformatics.volume_signs(coords, centers)
+        assert repaired

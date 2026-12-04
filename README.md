@@ -230,7 +230,8 @@ barrier = sparta_barrier(rxn, calculator=XTBCalculation())
 The defaults of `run_sparta` are the published settings. Since 0.3.0, boat and
 twist saturated six-membered rings are rebuilt as chairs during initial
 generation; install `sparta-chem==0.2.0` to reproduce the published conformers
-exactly. Stated explicitly:
+exactly. In 0.3.0 the rebuild could invert ring stereocentres; 0.3.1 keeps the
+configuration of every stereocentre. Stated explicitly:
 
 ```python
 from sparta import Reaction, XTBCalculation, run_sparta
