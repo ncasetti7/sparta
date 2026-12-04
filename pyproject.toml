@@ -2,7 +2,7 @@
 # The import name stays `sparta`; only the distribution name is qualified,
 # because `sparta` on PyPI is an unrelated RDF library.
 name = "sparta-chem"
-version = "0.3.0"
+version = "0.3.1"
 description = "Steric Path Alignment for Reactive Transformation Assessment"
 readme = "README.md"
 license = "MIT"

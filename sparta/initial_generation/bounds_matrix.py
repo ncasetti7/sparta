@@ -18,7 +18,9 @@ import numpy as np
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdDistGeom
 
-from sparta.cheminformatics import add_more_coords_to_mol, chair_rings, chair_templates, saturated_six_rings
+from sparta.cheminformatics import (
+    add_more_coords_to_mol, chair_rings, chair_templates, saturated_six_rings, stereo_centers, volume_signs,
+)
 from sparta.initial_generation.dg_optimizer import optimize_to_bounds_matrix_and_rmsd
 from sparta.iterative_alignment.force_propagation import BOND_BREAK_TOLERANCE, transform_mol
 
@@ -151,12 +153,17 @@ def _generate_reaction_conformers_single(
             for mol in (reaction.reactant_mol, reaction.product_mol)
         )
     templates, product_templates = reaction.chair_templates
+    # Bounds relaxation has no chirality term, so spectator stereocentres are checked explicitly.
+    centers = stereo_centers(reaction.reactant_mol, {atom for bond in changing_bonds for atom in bond})
     for conf in reactant_mol.GetConformers():
-        coords, changed = chair_rings(reactant_mol, conf.GetPositions(), templates)
+        embedded = conf.GetPositions()
+        coords, changed = chair_rings(reactant_mol, embedded, templates)
         if changed:
             coords = optimize_to_bounds_matrix_and_rmsd(
                 coords, reactant_bm, coords, max_iter=500, weight_rmsd=0.5
             )
+            if volume_signs(coords, centers) != volume_signs(embedded, centers):
+                continue
             for i, xyz in enumerate(coords):
                 conf.SetAtomPosition(i, xyz.tolist())
 
@@ -191,6 +198,8 @@ def _generate_reaction_conformers_single(
                 final_product_coords, product_bm, final_product_coords, max_iter=500, weight_rmsd=0.5
             )
         if _bond_bound_violation(final_product_coords, product_bm, product_bonds) > BOND_BREAK_TOLERANCE:
+            continue
+        if volume_signs(final_product_coords, centers) != volume_signs(reactant_coords, centers):
             continue
         product_mol = add_more_coords_to_mol(final_product_coords, product_mol)
         used_reac_conf_ids.append(reac_conf_id)

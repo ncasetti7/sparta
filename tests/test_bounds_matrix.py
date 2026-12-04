@@ -157,3 +157,46 @@ class TestGenerateInitialConformers:
         n = rxn_with_conformers.reactant_mol.GetNumAtoms()
         assert c["reactant_bounds_matrix"].shape == (n, n)
         assert c["product_bounds_matrix"].shape == (n, n)
+
+
+# ---------------------------------------------------------------------------
+# stereocentres
+# ---------------------------------------------------------------------------
+
+def _chiral_proton_transfer():
+    """3-Methylcyclohexanol passing its hydroxyl proton to ammonia; both ring stereocentres are specified."""
+    mol = Chem.AddHs(Chem.MolFromSmiles("C[C@H]1CCC[C@@H](O)C1.N"))
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(atom.GetIdx() + 1)
+    oxygen = next(a for a in mol.GetAtoms() if a.GetSymbol() == "O")
+    proton = next(n for n in oxygen.GetNeighbors() if n.GetSymbol() == "H")
+    nitrogen = next(a for a in mol.GetAtoms() if a.GetSymbol() == "N")
+    product = Chem.RWMol(mol)
+    product.RemoveBond(oxygen.GetIdx(), proton.GetIdx())
+    product.AddBond(nitrogen.GetIdx(), proton.GetIdx(), Chem.BondType.SINGLE)
+    product.GetAtomWithIdx(oxygen.GetIdx()).SetFormalCharge(-1)
+    product.GetAtomWithIdx(nitrogen.GetIdx()).SetFormalCharge(1)
+    Chem.SanitizeMol(product)
+    return Chem.MolToSmiles(mol), Chem.MolToSmiles(product)
+
+
+def _unmapped(mol):
+    mol = Chem.Mol(mol)
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(0)
+    return mol
+
+
+def test_pairs_keep_specified_stereocentres():
+    reactant, product = _chiral_proton_transfer()
+    rxn = Reaction(reactant_smiles=reactant, product_smiles=product, n_conformers=10, n_seeds=1,
+                   stretch_factors=1.5, top_k=2, n_images=3)
+    for seed in range(4):
+        reac_mol, prod_mol, _, _ = _generate_reaction_conformers_single(rxn, stretch_factor=1.5, seed=seed)
+        for mol, reference in ((reac_mol, rxn.reactant_mol), (prod_mol, rxn.product_mol)):
+            expected = Chem.FindMolChiralCenters(_unmapped(reference))
+            assert len(expected) == 2
+            for conf in mol.GetConformers():
+                perceived = _unmapped(mol)
+                Chem.AssignStereochemistryFrom3D(perceived, confId=conf.GetId())
+                assert Chem.FindMolChiralCenters(perceived) == expected

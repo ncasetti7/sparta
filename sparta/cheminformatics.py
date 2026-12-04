@@ -632,17 +632,45 @@ def chair_rings(
         fit = list(ring) + anchors
         weights = np.array([1.0] * 6 + [10.0] * len(anchors))
         rows = [members.index(m) for m in fit]
-        best = None
+        centers = [(i, _first_neighbors(mol, i)) for i in ring if _is_ring_stereo_carbon(mol, i)]
+        reference = volume_signs(coords, centers)
+        trials = []
         for chair in chairs:
             placed = _weighted_superpose(chair, chair[rows], coords[fit], weights)
             error = float(np.sum(weights * np.sum((placed[rows] - coords[fit]) ** 2, axis=1)))
-            if best is None or error < best[0]:
-                best = (error, placed)
-        for k, m in enumerate(members):
-            if k < 6 or mol.GetAtomWithIdx(m).GetSymbol() == "H":
-                coords[m] = best[1][k]
-        changed = True
+            trial = coords.copy()
+            for k, m in enumerate(members):
+                if k < 6 or mol.GetAtomWithIdx(m).GetSymbol() == "H":
+                    trial[m] = placed[k]
+            trials.append((error, trial))
+        # The templates carry no stereochemistry, so a chair that would invert a ring carbon is skipped.
+        kept = [trial for _, trial in sorted(trials, key=lambda t: t[0]) if volume_signs(trial, centers) == reference]
+        if kept:
+            coords, changed = kept[0], True
     return coords, changed
+
+
+def stereo_centers(mol: Chem.Mol, exclude=()) -> List[Tuple[int, List[int]]]:
+    """Carbon stereocentres, assigned or not, outside ``exclude``, each with three neighbor indices."""
+    unmapped = Chem.Mol(mol)
+    for atom in unmapped.GetAtoms():
+        atom.SetAtomMapNum(0)
+    centers = Chem.FindMolChiralCenters(unmapped, includeUnassigned=True, useLegacyImplementation=False)
+    return [(i, _first_neighbors(mol, i)) for i, _ in centers if mol.GetAtomWithIdx(i).GetSymbol() == "C" and i not in exclude]
+
+
+def volume_signs(coords: np.ndarray, centers: List[Tuple[int, List[int]]]) -> List[float]:
+    """Sign of the chiral volume spanned by each center's three neighbors."""
+    return [float(np.sign(np.linalg.det(coords[neighbors] - coords[i]))) for i, neighbors in centers]
+
+
+def _first_neighbors(mol: Chem.Mol, i: int) -> List[int]:
+    return [n.GetIdx() for n in mol.GetAtomWithIdx(i).GetNeighbors()][:3]
+
+
+def _is_ring_stereo_carbon(mol: Chem.Mol, i: int) -> bool:
+    atom = mol.GetAtomWithIdx(i)
+    return atom.GetSymbol() == "C" and atom.GetDegree() == 4 and sum(n.GetSymbol() == "H" for n in atom.GetNeighbors()) < 2
 
 
 def _weighted_superpose(
