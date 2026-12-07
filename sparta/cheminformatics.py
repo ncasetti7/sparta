@@ -56,18 +56,26 @@ def add_more_coords_to_mol(coords: np.ndarray, mol: Chem.Mol) -> Chem.Mol:
     return mol
 
 
+def _embed(mol: Chem.Mol, seed: Optional[int]) -> None:
+    """Embed one conformer, retrying from random coordinates if the default start fails.
+
+    The default start builds coordinates from a sampled distance matrix and can fail on
+    every attempt for large molecules (e.g. bulky phosphine Pd complexes).
+    """
+    kwargs = {"maxAttempts": 100000} if seed is None else {"maxAttempts": 100000, "randomSeed": seed + 1}
+    if AllChem.EmbedMolecule(mol, **kwargs) == 0:
+        return
+    if AllChem.EmbedMolecule(mol, useRandomCoords=True, **kwargs) != 0:
+        raise ValueError("Could not embed molecule.")
+
+
 def generate_conformer(mol: Chem.Mol, smiles: str, seed: Optional[int]) -> Chem.Mol:
     """
     Generate a single ETKDG conformer. For multi-fragment SMILES (bimolecular),
     each fragment is embedded separately and translated along a different axis
     to avoid initial overlaps.
     """
-    if seed is not None:
-        result = AllChem.EmbedMolecule(mol, maxAttempts=100000, randomSeed=seed + 1)
-    else:
-        result = AllChem.EmbedMolecule(mol, maxAttempts=100000)
-    if result != 0:
-        raise ValueError("Could not embed molecule.")
+    _embed(mol, seed)
 
     if "." in smiles:
         final_coords_symbols = {}
@@ -78,12 +86,7 @@ def generate_conformer(mol: Chem.Mol, smiles: str, seed: Optional[int]) -> Chem.
             ps = Chem.SmilesParserParams()
             ps.removeHs = False
             temp_mol = assign_metal_hybridization(Chem.MolFromSmiles(smi, ps))
-            if seed is not None:
-                result = AllChem.EmbedMolecule(temp_mol, maxAttempts=100000, randomSeed=seed + 1)
-            else:
-                result = AllChem.EmbedMolecule(temp_mol, maxAttempts=100000)
-            if result != 0:
-                raise ValueError("Could not embed molecule.")
+            _embed(temp_mol, seed)
             AllChem.UFFOptimizeMolecule(temp_mol, maxIters=10000)
             conformer = temp_mol.GetConformer()
             for atom in temp_mol.GetAtoms():
