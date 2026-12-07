@@ -371,6 +371,28 @@ class TestGenerateConformer:
         _, coords_b = cheminformatics.get_coords_conformer(mol_b)
         np.testing.assert_allclose(coords_a, coords_b, atol=1e-6)
 
+    @pytest.mark.parametrize("smi", ["[F:1][F:2]", "[F:1][F:2].[Cl:3][Cl:4]"])
+    def test_random_coordinate_fallback(self, monkeypatch, smi):
+        """A failed default start is retried from random coordinates, for whole and fragment embeds."""
+        calls = []
+        real = cheminformatics.AllChem.EmbedMolecule
+
+        def default_start_fails(mol, **kwargs):
+            calls.append(kwargs.get("useRandomCoords", False))
+            return real(mol, **kwargs) if kwargs.get("useRandomCoords") else -1
+
+        monkeypatch.setattr(cheminformatics.AllChem, "EmbedMolecule", default_start_fails)
+        mol = cheminformatics.generate_conformer(cheminformatics.make_mol(smi), smi, seed=0)
+        assert mol.GetNumConformers() == 1
+        assert np.all(np.isfinite(cheminformatics.get_coords_conformer(mol)[1]))
+        embeds = 1 + (len(smi.split(".")) if "." in smi else 0)
+        assert calls == [False, True] * embeds
+
+    def test_embedding_failure_still_raises(self, monkeypatch):
+        monkeypatch.setattr(cheminformatics.AllChem, "EmbedMolecule", lambda mol, **kwargs: -1)
+        with pytest.raises(ValueError, match="Could not embed"):
+            cheminformatics.generate_conformer(cheminformatics.make_mol("[F:1][F:2]"), "[F:1][F:2]", seed=0)
+
 
 # ---------------------------------------------------------------------------
 # chair rings
