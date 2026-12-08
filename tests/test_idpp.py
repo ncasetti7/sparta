@@ -129,6 +129,19 @@ class TestIDPP:
 
         np.testing.assert_allclose(F_analytic, F_fd, atol=1e-6)
 
+    def test_recalculates_after_moving_atoms(self):
+        """Cached results are reused at the same positions and replaced after a move."""
+        initial = np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]])
+        final = np.array([[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]])
+        atoms = _make_atoms([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        atoms.calc = IDPP(initial, final, alpha=0.5)
+        e1 = atoms.get_potential_energy()
+        assert atoms.calc.check_state(atoms) == []
+        atoms.positions[1, 0] = 2.1
+        assert atoms.calc.check_state(atoms) == ["positions"]
+        assert atoms.get_potential_energy() < e1
+        np.testing.assert_allclose(atoms.get_forces(), np.zeros((2, 3)), atol=1e-8)
+
 
 # ---------------------------------------------------------------------------
 # create_idpp_calculators
