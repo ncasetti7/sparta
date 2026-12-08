@@ -61,6 +61,11 @@ class IDPP(Calculator):
             raise ValueError(f"alpha must be in [0, 1], got {self.alpha}.")
 
         self.target_distances = self._compute_target_distances()
+        # Weights depend only on the targets, so they are fixed per calculator.
+        valid = self.target_distances > 1e-10
+        self._weights = np.where(valid, 1.0 / np.where(valid, self.target_distances, 1.0) ** self.d_power, 0.0)
+        self._upper = np.triu_indices(n_atoms, k=1)
+        self._positions = None
 
     def _compute_target_distances(self) -> np.ndarray:
         """Linearly interpolate pairwise distances between initial and final images."""
@@ -70,41 +75,36 @@ class IDPP(Calculator):
         d_final = np.sqrt((diff_f * diff_f).sum(axis=-1))
         return (1.0 - self.alpha) * d_initial + self.alpha * d_final
 
+    def check_state(self, atoms, tol=1e-15):
+        """Report a change only when positions differ from the last calculation."""
+        if self._positions is None or not np.array_equal(atoms.positions, self._positions):
+            return ["positions"]
+        return []
+
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         if atoms is not None:
             self.atoms = atoms
-        Calculator.calculate(self, atoms, properties, system_changes)
-
         positions = self.atoms.get_positions()
-        n_atoms = len(positions)
+        self._positions = positions.copy()
 
         # Vectorized pairwise distance matrix: diff[i,j] = pos[i] - pos[j]
         diff = positions[:, None, :] - positions[None, :, :]   # (n, n, 3)
         current_distances = np.sqrt((diff * diff).sum(axis=-1))  # (n, n)
-
         d_t = self.target_distances  # (n, n)
 
         # Energy over upper triangle (i < j)
-        i_idx, j_idx = np.triu_indices(n_atoms, k=1)
-        d_ij = current_distances[i_idx, j_idx]
-        d_t_vals = d_t[i_idx, j_idx]
+        i_idx, j_idx = self._upper
+        self.results["energy"] = float(np.sum(
+            self._weights[i_idx, j_idx] * (current_distances[i_idx, j_idx] - d_t[i_idx, j_idx]) ** 2
+        ))
 
-        valid = d_t_vals > 1e-10
-        safe_dt = np.where(valid, d_t_vals, 1.0)
-        w = np.where(valid, 1.0 / (safe_dt ** self.d_power), 0.0)
-
-        self.results["energy"] = float(np.sum(w * (d_ij - d_t_vals) ** 2))
-
-        if "forces" in properties:
-            # scale[i,j] = -2 * w[i,j] * (d[i,j] - d_t[i,j]) / d[i,j]
-            # forces[i] = sum_j scale[i,j] * diff[i,j]  where diff[i,j] = pos[i] - pos[j]
-            valid_both = (d_t > 1e-10) & (current_distances > 1e-10)  # (n, n)
-            safe_d = np.where(valid_both, current_distances, 1.0)
-            safe_dt_full = np.where(valid_both, d_t, 1.0)
-            w_full = np.where(valid_both, 1.0 / (safe_dt_full ** self.d_power), 0.0)
-            scale = -2.0 * w_full * (current_distances - d_t) / safe_d  # (n, n)
-            self.results["forces"] = np.einsum("ij,ijk->ik", scale, diff)  # (n, 3)
-
+        # Forces are always computed: NEB asks for both at each geometry.
+        # scale[i,j] = -2 * w[i,j] * (d[i,j] - d_t[i,j]) / d[i,j]
+        # forces[i] = sum_j scale[i,j] * diff[i,j]  where diff[i,j] = pos[i] - pos[j]
+        valid = current_distances > 1e-10
+        w = np.where(valid, self._weights, 0.0)
+        scale = -2.0 * w * (current_distances - d_t) / np.where(valid, current_distances, 1.0)  # (n, n)
+        self.results["forces"] = np.einsum("ij,ijk->ik", scale, diff)  # (n, 3)
 
 def create_idpp_calculators(
     initial_atoms,
