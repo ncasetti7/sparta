@@ -45,13 +45,17 @@ Config file format (JSON)::
         "propagation_step_size": 2.0,
         "max_iterations": 40,
         "objective": "barrier",
-        "d_power": 4
+        "d_power": 4,
+        "atropisomer_axes": ""
     }
 
 Optional per-reaction columns in the input CSV (override the global config per row)::
 
     catalyst_atoms   space/semicolon-separated atom indices identifying the catalyst
     tether_anchor    one or more catalyst atom indices to tether (overrides tether_mode)
+    atropisomer_axes declared axes by atom-map number, ';'-separated, each
+                     'map_a-map_b' with optional ':R' / ':S' (e.g. '25-26:R; 40-41');
+                     an unlabelled axis is not checked
 """
 
 import argparse
@@ -121,6 +125,36 @@ def _parse_int_or_list(raw) -> "int | list | None":
     return values[0] if len(values) == 1 else values
 
 
+def _parse_atropisomer_axes(raw) -> "dict | None":
+    """
+    Parse a per-row axes cell like '25-26:R; 40-41' into
+    ``{(25, 26): 'R', (40, 41): None}``. Entries are ``map_a-map_b`` with an
+    optional ``:R`` / ``:S``, separated by ``;``.
+    """
+    if raw is None or not str(raw).strip():
+        return None
+    axes = {}
+    for entry in str(raw).split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        bond, _, label = entry.partition(":")
+        ends = bond.split("-")
+        label = label.strip().upper() or None
+        if len(ends) != 2 or label not in (None, "R", "S"):
+            raise ValueError(
+                f"atropisomer_axes entry {entry!r}: expected 'map_a-map_b' or 'map_a-map_b:R|S'."
+            )
+        try:
+            axis = (int(ends[0]), int(ends[1]))
+        except ValueError:
+            raise ValueError(f"atropisomer_axes entry {entry!r}: map numbers must be integers.") from None
+        if axis in axes or axis[::-1] in axes:
+            raise ValueError(f"atropisomer_axes entry {entry!r}: axis declared more than once.")
+        axes[axis] = label
+    return axes or None
+
+
 # ---------------------------------------------------------------------------
 # Per-reaction worker (must be top-level for multiprocessing pickling)
 # ---------------------------------------------------------------------------
@@ -171,6 +205,9 @@ def _process_reaction(task: tuple) -> tuple:
             score_cap=cfg["score_cap"],
             catalyst_atoms=_parse_int_list(row.get("catalyst_atoms")),
             tether_anchor=_parse_int_or_list(row.get("tether_anchor")),
+            atropisomer_axes=_parse_atropisomer_axes(
+                row.get("atropisomer_axes") or cfg.get("atropisomer_axes")
+            ),
             n_workers=n_workers,
         )
 
@@ -275,6 +312,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-score-cap", action="store_true",
         help="Disable the score-cap feasibility gate entirely.",
     )
+    p.add_argument(
+        "--atropisomer-axes", default=None,
+        help=(
+            "Default declared atropisomer axes by atom-map number, e.g. '25-26:R; 40-41'. "
+            "A row's atropisomer_axes column overrides it."
+        ),
+    )
 
     # Iterative alignment hyperparameters
     p.add_argument("--neb-fmax", type=float, default=None)
@@ -356,6 +400,7 @@ def _merge_config(args: argparse.Namespace) -> dict:
         "max_iterations": 40,
         "objective": "barrier",
         "d_power": 4,
+        "atropisomer_axes": None,
     }
 
     if args.config:
@@ -382,6 +427,7 @@ def _merge_config(args: argparse.Namespace) -> dict:
         "max_iterations": args.max_iterations,
         "objective": args.objective,
         "d_power": args.d_power,
+        "atropisomer_axes": args.atropisomer_axes,
     }
     for key, val in cli_map.items():
         if val is not None:
