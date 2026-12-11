@@ -382,6 +382,39 @@ AtropisomerAxes = Mapping[Tuple[int, int], "str | None"]
 """Declared atropisomer axes: ``{(map_a, map_b): "R" | "S" | None}``."""
 
 
+def parse_atropisomer_axes(raw) -> dict | None:
+    """
+    Parse declared axes like ``'25-26:R; 40-41'`` into
+    ``{(25, 26): 'R', (40, 41): None}``.
+
+    Entries are ``map_a-map_b`` with an optional ``:R`` / ``:S`` (either case),
+    separated by ``;``. An empty or missing value gives None. A malformed entry,
+    or an axis declared twice (in either direction), is a ``ValueError``.
+    """
+    if raw is None or not str(raw).strip():
+        return None
+    axes = {}
+    for entry in str(raw).split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        bond, _, label = entry.partition(":")
+        ends = bond.split("-")
+        label = label.strip().upper() or None
+        if len(ends) != 2 or label not in (None, "R", "S"):
+            raise ValueError(
+                f"atropisomer_axes entry {entry!r}: expected 'map_a-map_b' or 'map_a-map_b:R|S'."
+            )
+        try:
+            axis = (int(ends[0]), int(ends[1]))
+        except ValueError:
+            raise ValueError(f"atropisomer_axes entry {entry!r}: map numbers must be integers.") from None
+        if axis in axes or axis[::-1] in axes:
+            raise ValueError(f"atropisomer_axes entry {entry!r}: axis declared more than once.")
+        axes[axis] = label
+    return axes or None
+
+
 def _atom_index_for_map(mol: Chem.Mol, map_num: int) -> int:
     """Return the atom with ``map_num``; index ``map_num - 1`` if the mol has no maps."""
     has_maps = False

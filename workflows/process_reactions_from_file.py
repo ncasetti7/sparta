@@ -125,36 +125,6 @@ def _parse_int_or_list(raw) -> "int | list | None":
     return values[0] if len(values) == 1 else values
 
 
-def _parse_atropisomer_axes(raw) -> "dict | None":
-    """
-    Parse a per-row axes cell like '25-26:R; 40-41' into
-    ``{(25, 26): 'R', (40, 41): None}``. Entries are ``map_a-map_b`` with an
-    optional ``:R`` / ``:S``, separated by ``;``.
-    """
-    if raw is None or not str(raw).strip():
-        return None
-    axes = {}
-    for entry in str(raw).split(";"):
-        entry = entry.strip()
-        if not entry:
-            continue
-        bond, _, label = entry.partition(":")
-        ends = bond.split("-")
-        label = label.strip().upper() or None
-        if len(ends) != 2 or label not in (None, "R", "S"):
-            raise ValueError(
-                f"atropisomer_axes entry {entry!r}: expected 'map_a-map_b' or 'map_a-map_b:R|S'."
-            )
-        try:
-            axis = (int(ends[0]), int(ends[1]))
-        except ValueError:
-            raise ValueError(f"atropisomer_axes entry {entry!r}: map numbers must be integers.") from None
-        if axis in axes or axis[::-1] in axes:
-            raise ValueError(f"atropisomer_axes entry {entry!r}: axis declared more than once.")
-        axes[axis] = label
-    return axes or None
-
-
 # ---------------------------------------------------------------------------
 # Per-reaction worker (must be top-level for multiprocessing pickling)
 # ---------------------------------------------------------------------------
@@ -184,6 +154,7 @@ def _process_reaction(task: tuple) -> tuple:
         run_iterative_alignment,
         find_optimal_stretch_factor,
     )
+    from sparta.stereochemistry import parse_atropisomer_axes
 
     reactant_smiles = row["reactant_smiles"].strip()
     product_smiles = row["product_smiles"].strip()
@@ -205,7 +176,7 @@ def _process_reaction(task: tuple) -> tuple:
             score_cap=cfg["score_cap"],
             catalyst_atoms=_parse_int_list(row.get("catalyst_atoms")),
             tether_anchor=_parse_int_or_list(row.get("tether_anchor")),
-            atropisomer_axes=_parse_atropisomer_axes(
+            atropisomer_axes=parse_atropisomer_axes(
                 row.get("atropisomer_axes") or cfg.get("atropisomer_axes")
             ),
             n_workers=n_workers,

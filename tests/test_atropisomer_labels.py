@@ -19,6 +19,7 @@ from sparta.stereochemistry import (
     atropisomer_stereo_matches,
     atropisomer_stereo_references,
     label_atropisomer_axes,
+    parse_atropisomer_axes,
 )
 
 DATA = Path(__file__).parent / "data"
@@ -372,3 +373,49 @@ class TestOpenChainAxisInReaction:
             assert atropisomer_stereo_matches(pair["product_coords"], rxn.product_atropisomer_refs)
             torsion = atropisomer_axis_value(pair["reactant_coords"], a, b, cl_a, cl_b)
             assert (torsion < 0.0) == (label == "R")
+
+
+class TestParseAtropisomerAxes:
+    def test_labelled_and_unlabelled_axes(self):
+        assert parse_atropisomer_axes("25-26:R; 40-41 ;8-9:s") == {
+            (25, 26): "R",
+            (40, 41): None,
+            (8, 9): "S",
+        }
+
+    @pytest.mark.parametrize("raw", [None, "", "  "])
+    def test_empty_cell_means_no_axes(self, raw):
+        assert parse_atropisomer_axes(raw) is None
+
+    @pytest.mark.parametrize(
+        "raw", ["25", "25-26:X", "a-b", "25-26-27", "25-26:R:S", "8-9:R; 8-9:S", "8-9:R; 9-8"]
+    )
+    def test_malformed_entries_are_refused(self, raw):
+        with pytest.raises(ValueError):
+            parse_atropisomer_axes(raw)
+
+
+class TestAxisAwayFromReaction:
+    """An axis whose atoms or ortho neighbours change bonds is refused."""
+
+    # Ortho carbon c2 (axis end 8) swaps its Cl:1 for Br:17.
+    ORTHO_REACTANT = BIARYL + ".[Br:17][Br:18]"
+    ORTHO_PRODUCT = BIARYL.replace("[Cl:1][c:2]", "[Br:17][c:2]") + ".[Cl:1][Br:18]"
+    # Meta carbon c3 swaps its H:17 for Br:18; c2's own bonds are unchanged.
+    META_BIARYL = BIARYL.replace("[cH:3]", "[c:3]([H:17])")
+    META_REACTANT = META_BIARYL + ".[Br:18][Br:19]"
+    META_PRODUCT = BIARYL.replace("[cH:3]", "[c:3]([Br:18])") + ".[H:17][Br:19]"
+
+    @pytest.mark.parametrize("label", ["R", None])
+    def test_ortho_neighbour_bond_change_is_refused(self, label):
+        from sparta import Reaction
+
+        with pytest.raises(ValueError, match="8-9"):
+            Reaction(self.ORTHO_REACTANT, self.ORTHO_PRODUCT, atropisomer_axes={BIARYL_AXIS: label})
+
+    def test_change_further_away_is_accepted(self):
+        from sparta import Reaction
+
+        rxn = Reaction(self.META_REACTANT, self.META_PRODUCT, atropisomer_axes={BIARYL_AXIS: "R"})
+        assert rxn.changing_bonds
+        assert len(rxn.reactant_atropisomer_refs) == 1

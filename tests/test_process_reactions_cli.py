@@ -13,26 +13,6 @@ cli = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(cli)
 
 
-class TestParseAtropisomerAxes:
-    def test_labelled_and_unlabelled_axes(self):
-        assert cli._parse_atropisomer_axes("25-26:R; 40-41 ;8-9:s") == {
-            (25, 26): "R",
-            (40, 41): None,
-            (8, 9): "S",
-        }
-
-    @pytest.mark.parametrize("raw", [None, "", "  "])
-    def test_empty_cell_means_no_axes(self, raw):
-        assert cli._parse_atropisomer_axes(raw) is None
-
-    @pytest.mark.parametrize(
-        "raw", ["25", "25-26:X", "a-b", "25-26-27", "25-26:R:S", "8-9:R; 8-9:S", "8-9:R; 9-8"]
-    )
-    def test_malformed_entries_are_refused(self, raw):
-        with pytest.raises(ValueError):
-            cli._parse_atropisomer_axes(raw)
-
-
 # Open-chain biaryl (maps 1-16, axis 8-9) next to HBr addition to ethylene.
 BIARYL = (
     "[Cl:1][c:2]1[cH:3][cH:4][cH:5][c:6]([CH3:7])[c:8]1-[c:9]1[c:10]([Cl:11])"

@@ -36,7 +36,7 @@ from sparta.stereochemistry import (
     log_stereo_state,
     tetrahedral_stereo_references,
 )
-from sparta.stereochemistry.constraints import AtropisomerAxes
+from sparta.stereochemistry.constraints import AtropisomerAxes, _atom_index_for_map
 
 
 class Reaction:
@@ -232,6 +232,7 @@ class Reaction:
 
         # ── Reaction topology ─────────────────────────────────────────────
         self.changing_bonds: List[Tuple[int, int]] = self._compute_changing_bonds()
+        self._check_axes_away_from_reaction()
 
         # ── Reference conformers for bond-length initialisation ───────────
         # A quick UFF conformer (seed=0) is embedded here solely to obtain
@@ -390,6 +391,32 @@ class Reaction:
                 f"atropisomer_axes on the {side} side: {exc} Declared axes must be "
                 "present, unchanged, on both sides of the reaction."
             ) from exc
+
+    def _check_axes_away_from_reaction(self) -> None:
+        """
+        Refuse a declared axis whose atoms or ortho neighbours change bonds.
+
+        The axis reference is the same on both sides, so it only holds while
+        the reaction leaves the axis and the atoms that define its sense alone.
+        Axes the reaction forms or breaks are out of scope.
+        """
+        changed = {atom for bond in self.changing_bonds for atom in bond}
+        for map_a, map_b in self.atropisomer_axes:
+            near = set()
+            for mol in (self.reactant_mol, self.product_mol):
+                a = _atom_index_for_map(mol, map_a)
+                b = _atom_index_for_map(mol, map_b)
+                near |= {a, b}
+                near |= {n.GetIdx() for end in (a, b) for n in mol.GetAtomWithIdx(end).GetNeighbors()}
+            touched = sorted(
+                self.reactant_mol.GetAtomWithIdx(i).GetAtomMapNum() or i + 1 for i in near & changed
+            )
+            if touched:
+                raise ValueError(
+                    f"atropisomer_axes: axis {map_a}-{map_b} is changed by the reaction: "
+                    f"bonds of its atoms or ortho neighbours change (maps {touched}). "
+                    "Axes the reaction forms or breaks are out of scope."
+                )
 
     def _compute_changing_bonds(self) -> List[Tuple[int, int]]:
         """Symmetric difference of bond sets between reactant and product."""
