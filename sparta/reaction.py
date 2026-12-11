@@ -36,6 +36,7 @@ from sparta.stereochemistry import (
     log_stereo_state,
     tetrahedral_stereo_references,
 )
+from sparta.stereochemistry.constraints import AtropisomerAxes
 
 
 class Reaction:
@@ -144,6 +145,13 @@ class Reaction:
     n_workers : int
         Default number of worker processes used by method calls when
         ``n_workers`` is not passed explicitly.
+    atropisomer_axes : dict, optional
+        Declared atropisomer axes, ``{(map_a, map_b): "R" | "S" | None}``, by
+        atom-map number. Each labelled axis is set on the bond of every mol
+        built from the SMILES (reactant, product and the reference mols), so
+        ``reactant_atropisomer_refs`` / ``product_atropisomer_refs`` take the
+        declared sign. An unlabelled (``None``) axis gets no reference and is
+        not checked. Each axis must exist as the same single bond on both sides.
     """
 
     def __init__(
@@ -171,9 +179,14 @@ class Reaction:
         score_cap: Optional[float] = 3.0,
         stereo_debug: bool = False,
         n_workers: int = 1,
+        atropisomer_axes: Optional[AtropisomerAxes] = None,
     ) -> None:
         self.reactant_smiles = reactant_smiles
         self.product_smiles = product_smiles
+        self.atropisomer_axes: Dict[Tuple[int, int], Optional[str]] = (
+            {} if atropisomer_axes is None
+            else {(int(a), int(b)): label for (a, b), label in atropisomer_axes.items()}
+        )
         self.stereo_debug = stereo_debug
         self.n_workers = n_workers
         self.n_conformers = n_conformers
@@ -199,8 +212,9 @@ class Reaction:
         self.score_cap = score_cap
 
         # ── Molecule objects ──────────────────────────────────────────────
-        self.reactant_mol: Chem.Mol = cheminformatics.make_mol(reactant_smiles)
-        self.product_mol: Chem.Mol = cheminformatics.make_mol(product_smiles)
+        axes = self.atropisomer_axes
+        self.reactant_mol: Chem.Mol = self._make_side_mol("reactant", reactant_smiles)
+        self.product_mol: Chem.Mol = self._make_side_mol("product", product_smiles)
 
         # ── Charge and multiplicity ───────────────────────────────────────
         reac_charge = rdmolops.GetFormalCharge(self.reactant_mol)
@@ -223,10 +237,10 @@ class Reaction:
         # A quick UFF conformer (seed=0) is embedded here solely to obtain
         # reference bond lengths.  The proper ETKDG conformers are generated
         # in generate_initial_conformers().
-        reac_ref = cheminformatics.make_mol(reactant_smiles)
-        prod_ref = cheminformatics.make_mol(product_smiles)
-        reac_ref = cheminformatics.generate_conformer(reac_ref, reactant_smiles, seed=0)
-        prod_ref = cheminformatics.generate_conformer(prod_ref, product_smiles, seed=0)
+        reac_ref = cheminformatics.make_mol(reactant_smiles, axes)
+        prod_ref = cheminformatics.make_mol(product_smiles, axes)
+        reac_ref = cheminformatics.generate_conformer(reac_ref, reactant_smiles, seed=0, axes=axes)
+        prod_ref = cheminformatics.generate_conformer(prod_ref, product_smiles, seed=0, axes=axes)
         _, reac_ref_coords = cheminformatics.get_coords_conformer(reac_ref)
         _, prod_ref_coords = cheminformatics.get_coords_conformer(prod_ref)
 
@@ -366,6 +380,16 @@ class Reaction:
         self.best_midpoint_sp_energy: Optional[float] = None
 
     # ── Internal helpers ──────────────────────────────────────────────────
+
+    def _make_side_mol(self, side: str, smiles: str) -> Chem.Mol:
+        """Parse one side of the reaction with the declared atropisomer axes."""
+        try:
+            return cheminformatics.make_mol(smiles, self.atropisomer_axes)
+        except ValueError as exc:
+            raise ValueError(
+                f"atropisomer_axes on the {side} side: {exc} Declared axes must be "
+                "present, unchanged, on both sides of the reaction."
+            ) from exc
 
     def _compute_changing_bonds(self) -> List[Tuple[int, int]]:
         """Symmetric difference of bond sets between reactant and product."""

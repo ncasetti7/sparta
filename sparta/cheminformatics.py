@@ -11,11 +11,17 @@ from rdkit.Chem import AllChem, rdDetermineBonds, rdDistGeom, rdMolTransforms
 from rdkit.Geometry import Point3D
 from ase import Atoms
 
+from sparta.stereochemistry.constraints import AtropisomerAxes, label_atropisomer_axes
 
-def make_mol(smi: str) -> Chem.Mol:
+
+def make_mol(smi: str, axes: Optional[AtropisomerAxes] = None) -> Chem.Mol:
     """
     Initialize an RDKit molecule from a mapped SMILES string, reordering atoms
     so that atom indices match atom map numbers (1-indexed → 0-indexed).
+
+    ``axes`` declares atropisomer axes as ``{(map_a, map_b): "R" | "S" | None}``;
+    labelled axes are set on the bond with
+    :func:`sparta.stereochemistry.label_atropisomer_axes` after renumbering.
     """
     ps = Chem.SmilesParserParams()
     ps.removeHs = False
@@ -27,7 +33,10 @@ def make_mol(smi: str) -> Chem.Mol:
         else:
             fake_map.append(atom.GetAtomMapNum() - 1)
     indices_order = sorted(range(len(fake_map)), key=lambda x: fake_map[x])
-    return Chem.RenumberAtoms(og, indices_order)
+    mol = Chem.RenumberAtoms(og, indices_order)
+    if axes:
+        mol = label_atropisomer_axes(mol, axes)
+    return mol
 
 
 def add_coords_to_mol(coords: np.ndarray, mol: Chem.Mol) -> Chem.Mol:
@@ -53,11 +62,21 @@ def add_more_coords_to_mol(coords: np.ndarray, mol: Chem.Mol) -> Chem.Mol:
     return mol
 
 
-def generate_conformer(mol: Chem.Mol, smiles: str, seed: Optional[int]) -> Chem.Mol:
+def generate_conformer(
+    mol: Chem.Mol,
+    smiles: str,
+    seed: Optional[int],
+    axes: Optional[AtropisomerAxes] = None,
+) -> Chem.Mol:
     """
     Generate a single ETKDG conformer. For multi-fragment SMILES (bimolecular),
     each fragment is embedded separately and translated along a different axis
     to avoid initial overlaps.
+
+    ``axes`` (as for :func:`make_mol`) are re-applied to each re-parsed fragment
+    so that ETKDG sees the same atropisomer labels as ``mol``. ETKDG honours an
+    open-chain axis label but not one inside a ring, so the coordinates of a
+    ring axis may still show either atropisomer; only the label is authoritative.
     """
     if seed is not None:
         result = AllChem.EmbedMolecule(mol, maxAttempts=100000, randomSeed=seed + 1)
@@ -76,6 +95,8 @@ def generate_conformer(mol: Chem.Mol, smiles: str, seed: Optional[int]) -> Chem.
             ps = Chem.SmilesParserParams()
             ps.removeHs = False
             temp_mol = Chem.MolFromSmiles(smi, ps)
+            if axes:
+                temp_mol = _label_fragment_axes(temp_mol, axes)
             if seed is not None:
                 result = AllChem.EmbedMolecule(temp_mol, maxAttempts=100000, randomSeed=seed + 1)
             else:
@@ -97,6 +118,13 @@ def generate_conformer(mol: Chem.Mol, smiles: str, seed: Optional[int]) -> Chem.
         AllChem.UFFOptimizeMolecule(mol, maxIters=10000, ignoreInterfragInteractions=False)
 
     return mol
+
+
+def _label_fragment_axes(fragment: Chem.Mol, axes: AtropisomerAxes) -> Chem.Mol:
+    """Label the axes whose two map numbers both lie in ``fragment``."""
+    maps = {atom.GetAtomMapNum() for atom in fragment.GetAtoms()}
+    in_fragment = {axis: label for axis, label in axes.items() if set(axis) <= maps}
+    return label_atropisomer_axes(fragment, in_fragment) if in_fragment else fragment
 
 
 def transfer_conformer(src_mol: Chem.Mol, dst_mol: Chem.Mol, src_conf_id: int = 0) -> int:

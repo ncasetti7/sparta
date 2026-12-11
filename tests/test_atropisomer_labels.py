@@ -249,3 +249,126 @@ class TestLabelling:
         assert ref.margin > 0.0
         assert atropisomer_stereo_matches(coords, [ref], require_margin=True)
         assert not atropisomer_stereo_matches(_mirror(coords), [ref])
+
+
+# A CPA spectator next to HBr addition to ethylene (substrate maps 38-41).
+CPA_RXN_REACTANT = CPA + ".[CH2:38]=[CH2:39].[H:40][Br:41]"
+CPA_RXN_PRODUCT = CPA + ".[H:40][CH2:38][CH2:39][Br:41]"
+
+
+def _cpa_reaction(axes):
+    from sparta import Reaction
+
+    return Reaction(CPA_RXN_REACTANT, CPA_RXN_PRODUCT, atropisomer_axes=axes)
+
+
+class TestReactionAxes:
+    """``Reaction(atropisomer_axes=...)`` labels every mol it builds from SMILES."""
+
+    def test_labelled_cpa_axis_gives_declared_reference_on_both_sides(self):
+        r = _cpa_reaction({CPA_AXIS: "R"})
+        s = _cpa_reaction({CPA_AXIS: "S"})
+        axis = tuple(i - 1 for i in CPA_AXIS)
+        for rxn in (r, s):
+            assert [ref.axis for ref in rxn.reactant_atropisomer_refs] == [axis]
+            assert [ref.axis for ref in rxn.product_atropisomer_refs] == [axis]
+        assert r.reactant_atropisomer_refs[0].sign == r.product_atropisomer_refs[0].sign
+        assert r.reactant_atropisomer_refs[0].sign == -s.reactant_atropisomer_refs[0].sign
+
+        # Ra = M: the reference matches exactly the embeddings with a negative
+        # high-priority (O-bearing ortho) torsion, whatever conformer 0 was.
+        cpa = Chem.AddHs(Chem.MolFromSmiles(CPA))
+        cids = AllChem.EmbedMultipleConfs(cpa, 12, randomSeed=3)
+        n = r.reactant_mol.GetNumAtoms()
+        seen = set()
+        for cid in cids:
+            coords = np.zeros((n, 3))
+            coords[:37] = cpa.GetConformer(cid).GetPositions()[:37]
+            is_m = _oxygen_ortho_torsion(cpa, coords, *axis) < 0.0
+            seen.add(is_m)
+            for refs in (r.reactant_atropisomer_refs, r.product_atropisomer_refs):
+                assert atropisomer_stereo_matches(coords, refs) == is_m
+            assert atropisomer_stereo_matches(coords, s.reactant_atropisomer_refs) == (not is_m)
+        assert seen == {True, False}
+
+    def test_unlabelled_axis_gives_no_reference(self):
+        rxn = _cpa_reaction({CPA_AXIS: None})
+        assert rxn.reactant_atropisomer_refs == []
+        assert rxn.product_atropisomer_refs == []
+
+    def test_no_axes_keeps_smiles_labels_unchanged(self):
+        from sparta import Reaction
+
+        biaryl = Chem.MolFromSmiles(OPEN_CHAIN["dichloro-dimethylbiphenyl"][0])
+        biaryl.GetBondBetweenAtoms(7, 8).SetStereo(Chem.BondStereo.STEREOATROPCW)
+        cx = Chem.MolToCXSmiles(biaryl)
+        # Recorded from faa169d, before atropisomer_axes existed.
+        before = dict(axis=(7, 8), descriptor_atoms=(1, 9), label="CW", sign=1.0)
+        for axes in (None, {}):
+            rxn = Reaction(cx, cx, atropisomer_axes=axes)
+            for refs in (rxn.reactant_atropisomer_refs, rxn.product_atropisomer_refs):
+                (ref,) = refs
+                assert {k: getattr(ref, k) for k in before} == before
+        assert _cpa_reaction(None).reactant_atropisomer_refs == []
+
+    def test_axis_missing_on_one_side_is_refused_naming_the_side(self):
+        from sparta import Reaction
+
+        with pytest.raises(ValueError, match="product side"):
+            Reaction(BIARYL, BIARYL.replace("-", "."), atropisomer_axes={BIARYL_AXIS: "R"})
+
+
+class TestMakeMolAxes:
+    def test_make_mol_labels_declared_axis_after_renumbering(self):
+        # Written out of map order: make_mol must renumber before labelling.
+        smiles = Chem.MolToSmiles(Chem.MolFromSmiles(BINOL), rootedAtAtom=15)
+        assert not smiles.startswith("[OH:1]")
+        r = cheminformatics.make_mol(smiles, {BINOL_AXIS: "R"})
+        s = cheminformatics.make_mol(smiles, {BINOL_AXIS: "S"})
+        coords = _binol_crystal_coords(DATA / "cod_2008095_R_binol.xyz")
+        assert atropisomer_stereo_matches(coords, atropisomer_stereo_references(r, coords))
+        assert not atropisomer_stereo_matches(coords, atropisomer_stereo_references(s, coords))
+        assert atropisomer_stereo_references(cheminformatics.make_mol(smiles), coords) == []
+
+
+# Open-chain biaryl (maps 1-16, axis 8-9) next to HBr addition to ethylene.
+BIARYL, BIARYL_AXIS = OPEN_CHAIN["dichloro-dimethylbiphenyl"]
+BIARYL_RXN_REACTANT = BIARYL + ".[CH2:17]=[CH2:18].[H:19][Br:20]"
+BIARYL_RXN_PRODUCT = BIARYL + ".[H:19][CH2:17][CH2:18][Br:20]"
+
+
+class TestOpenChainAxisInReaction:
+    @pytest.mark.parametrize("label", ["R", "S"])
+    def test_reference_conformer_and_ts_guesses_carry_declared_axis(self, label):
+        from sparta import Reaction
+
+        rxn = Reaction(
+            BIARYL_RXN_REACTANT,
+            BIARYL_RXN_PRODUCT,
+            atropisomer_axes={BIARYL_AXIS: label},
+            n_conformers=4,
+            n_images=3,
+            top_k=4,
+        )
+        (ref,) = rxn.reactant_atropisomer_refs
+        # The per-fragment re-parse in generate_conformer keeps the label, so
+        # ETKDG embeds the declared atropisomer for the reference conformer.
+        assert atropisomer_stereo_matches(rxn.reac_ref_coords, rxn.reactant_atropisomer_refs)
+        assert atropisomer_stereo_matches(rxn.prod_ref_coords, rxn.product_atropisomer_refs)
+
+        # Independent of SPARTA's sign rule: Ra = M, i.e. the Cl-Cl torsion
+        # (Cl ortho outranks CH3 ortho) is negative for R.
+        a, b = (i - 1 for i in BIARYL_AXIS)
+        cl = [i for i in range(16) if rxn.reactant_mol.GetAtomWithIdx(i).GetSymbol() == "Cl"]
+        cl_a = next(n.GetIdx() for n in rxn.reactant_mol.GetAtomWithIdx(a).GetNeighbors()
+                    if any(x.GetIdx() in cl for x in n.GetNeighbors()))
+        cl_b = next(n.GetIdx() for n in rxn.reactant_mol.GetAtomWithIdx(b).GetNeighbors()
+                    if any(x.GetIdx() in cl for x in n.GetNeighbors()))
+
+        rxn.generate_initial_conformers()
+        assert rxn.top_k_conformers
+        for pair in rxn.top_k_conformers:
+            assert atropisomer_stereo_matches(pair["reactant_coords"], rxn.reactant_atropisomer_refs)
+            assert atropisomer_stereo_matches(pair["product_coords"], rxn.product_atropisomer_refs)
+            torsion = atropisomer_axis_value(pair["reactant_coords"], a, b, cl_a, cl_b)
+            assert (torsion < 0.0) == (label == "R")

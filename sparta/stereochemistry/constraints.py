@@ -378,6 +378,9 @@ def atropisomer_stereo_references(
 
 _RA_SA_TO_HELICITY = {"R": "M", "S": "P"}
 
+AtropisomerAxes = Mapping[Tuple[int, int], "str | None"]
+"""Declared atropisomer axes: ``{(map_a, map_b): "R" | "S" | None}``."""
+
 
 def _atom_index_for_map(mol: Chem.Mol, map_num: int) -> int:
     """Return the atom with ``map_num``; index ``map_num - 1`` if the mol has no maps."""
@@ -401,7 +404,7 @@ def _axis_helicity(mol: Chem.Mol, bond_idx: int) -> str | None:
 
 def label_atropisomer_axes(
     mol: Chem.Mol,
-    axes: Mapping[Tuple[int, int], str | None],
+    axes: AtropisomerAxes,
 ) -> Chem.Mol:
     """
     Return a copy of ``mol`` with declared atropisomer axes labelled on the bond.
