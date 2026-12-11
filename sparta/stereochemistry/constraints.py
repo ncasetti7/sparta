@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 from rdkit import Chem
+from rdkit.Chem import rdCIPLabeler
 
 ChiralVolumeConstraint = Tuple[int, int, int, int, float, float]
 
@@ -244,17 +245,74 @@ def alkene_stereo_references(
     return references
 
 
+def _lowest_index_neighbor(mol: Chem.Mol, atom: int, partner: int) -> int | None:
+    """
+    Return the lower-index of the two neighbours of ``atom`` other than ``partner``.
+
+    Returns None unless there are exactly two, since the CW/CCW sign rule assumes
+    a planar axis atom with one ortho neighbour on each side of the axis.
+    """
+    others = [
+        neighbor.GetIdx()
+        for neighbor in mol.GetAtomWithIdx(atom).GetNeighbors()
+        if neighbor.GetIdx() != partner
+    ]
+    return min(others) if len(others) == 2 else None
+
+
+def _atropisomer_label_sign(
+    mol: Chem.Mol,
+    bond: Chem.Bond,
+    descriptor_atoms: Tuple[int, int],
+) -> float | None:
+    """
+    Return the sign of ``sin(dihedral i-a-b-j)`` that the bond's CW/CCW label demands.
+
+    RDKit defines the atropisomer label geometrically (``Atropisomers.cpp``,
+    ``DetectAtropisomerChiralityOneBond``): take the lowest-index neighbour of
+    each axis atom, ignoring the bond's stereo atoms. CW means the cross product
+    of the two neighbour vectors points along the begin->end axis. That triple
+    product has the sign of the dihedral ``n_a-a-b-n_b``. Swapping either end's
+    neighbour for the other ortho atom of a planar (sp2) axis atom moves it to the
+    opposite side of the axis, which flips the sign once per swap.
+    """
+    a = bond.GetBeginAtomIdx()
+    b = bond.GetEndAtomIdx()
+    n_a = _lowest_index_neighbor(mol, a, b)
+    n_b = _lowest_index_neighbor(mol, b, a)
+    if n_a is None or n_b is None:
+        return None
+    sign = 1.0 if bond.GetStereo() == Chem.BondStereo.STEREOATROPCW else -1.0
+    i, j = descriptor_atoms
+    if i != n_a:
+        sign = -sign
+    if j != n_b:
+        sign = -sign
+    return sign
+
+
 def atropisomer_stereo_references(
     mol: Chem.Mol,
     coords: np.ndarray | None = None,
+    owner=None,
 ) -> List[AtropisomerStereoReference]:
     """
     Build reference labels and signed torsion descriptors for atropisomer axes.
 
-    RDKit represents atropisomerism as bond stereo, usually serialized in
-    CXSMILES as ``|wU:...|`` or ``|wD:...|`` fields. The graph is copied and atom
-    maps are stripped before stereo perception, while original atom indices are
-    retained for coordinate descriptors.
+    RDKit represents atropisomerism as bond stereo (``STEREOATROPCW``/``CCW``),
+    set by :func:`label_atropisomer_axes` or read from CXSMILES ``wU``/``wD``.
+    The expected ``sign`` comes from that label alone (see
+    :func:`_atropisomer_label_sign`), so it does not depend on which atropisomer
+    an embedder happened to produce. This matters for axes inside rings, where
+    ETKDG does not honour the label.
+
+    ``coords`` (or the mol's conformer) only fills the informational
+    ``value``/``angle`` fields and sets ``margin``, which is half of ``|value|``.
+    The mirror image has the same ``|value|``, so the margin is still sensible
+    when ``coords`` has the wrong atropisomer. That disagreement is printed when
+    stereo debugging is enabled (``owner.stereo_debug`` or
+    ``SPARTA_STEREO_DEBUG``). The graph is copied and atom maps are stripped
+    before stereo perception; original atom indices are kept.
     """
     stereo_mol = _unmapped_stereo_copy(mol)
     Chem.AssignStereochemistry(stereo_mol, force=True, cleanIt=True)
@@ -290,24 +348,105 @@ def atropisomer_stereo_references(
         if not left or not right:
             continue
         i, j = left[0], right[0]
+        sign = _atropisomer_label_sign(stereo_mol, bond, (i, j))
+        if sign is None:
+            continue
         angle = _dihedral_angle(positions, i, a, b, j)
         value = float(np.sin(angle))
-        if abs(value) < 1e-6:
-            continue
+        label = "CW" if stereo == Chem.BondStereo.STEREOATROPCW else "CCW"
+        if sign * value <= 0.0 and stereo_debug_enabled(owner):
+            print(
+                f"[SPARTA stereo] atropisomer axis {a}-{b} ({label}): label expects "
+                f"sign {sign:+.0f} for {i}-{a}-{b}-{j}, coords give {value:+.3f}; "
+                "using the label"
+            )
         references.append(
             AtropisomerStereoReference(
                 bond_index=bond_idx,
                 axis=(a, b),
                 controlling_atoms=controlling,
                 descriptor_atoms=(i, j),
-                label="CW" if stereo == Chem.BondStereo.STEREOATROPCW else "CCW",
-                sign=1.0 if value > 0.0 else -1.0,
+                label=label,
+                sign=sign,
                 value=value,
                 angle=angle,
                 margin=0.5 * abs(value),
             )
         )
     return references
+
+
+_RA_SA_TO_HELICITY = {"R": "M", "S": "P"}
+
+
+def _atom_index_for_map(mol: Chem.Mol, map_num: int) -> int:
+    """Return the atom with ``map_num``; index ``map_num - 1`` if the mol has no maps."""
+    has_maps = False
+    for atom in mol.GetAtoms():
+        if atom.GetAtomMapNum() == map_num:
+            return atom.GetIdx()
+        has_maps = has_maps or atom.GetAtomMapNum() != 0
+    if not has_maps and 1 <= map_num <= mol.GetNumAtoms():
+        return map_num - 1
+    raise ValueError(f"No atom with map number {map_num} in the mol.")
+
+
+def _axis_helicity(mol: Chem.Mol, bond_idx: int) -> str | None:
+    """Return RDKit's CIP P/M label for an atropisomer bond, ignoring atom maps."""
+    stereo_mol = _unmapped_stereo_copy(mol)
+    rdCIPLabeler.AssignCIPLabels(stereo_mol)
+    bond = stereo_mol.GetBondWithIdx(bond_idx)
+    return bond.GetProp("_CIPCode") if bond.HasProp("_CIPCode") else None
+
+
+def label_atropisomer_axes(
+    mol: Chem.Mol,
+    axes: Mapping[Tuple[int, int], str | None],
+) -> Chem.Mol:
+    """
+    Return a copy of ``mol`` with declared atropisomer axes labelled on the bond.
+
+    ``axes`` maps ``(map_a, map_b)`` to ``"R"``, ``"S"`` or ``None``. Atoms are
+    found by atom-map number; in a mol with no atom maps, by index ``map - 1``
+    (a :func:`sparta.cheminformatics.make_mol` mol has index = map - 1 anyway).
+    Ra/Sa are mapped to RDKit's CIP helicity as Ra = M and Sa = P. This was checked against crystal structures of
+    (R)- and (S)-BINOL. Each labelled bond gets ``STEREOATROPCW`` with its
+    lowest-index neighbours as stereo atoms, and is switched to CCW if the CIP
+    labeler then reports the other helicity. Unlabelled (``None``) axes are left
+    alone.
+    """
+    labelled = Chem.Mol(mol)
+    targets = []
+    for (map_a, map_b), label in axes.items():
+        if label is None:
+            continue
+        label = str(label).strip().upper()
+        if label not in _RA_SA_TO_HELICITY:
+            raise ValueError(f"Atropisomer axis {map_a}-{map_b}: label must be R or S, got {label!r}.")
+        a = _atom_index_for_map(labelled, map_a)
+        b = _atom_index_for_map(labelled, map_b)
+        bond = labelled.GetBondBetweenAtoms(a, b)
+        if bond is None or bond.GetBondType() != Chem.BondType.SINGLE:
+            raise ValueError(f"Atropisomer axis {map_a}-{map_b} is not a single bond.")
+        n_a = _lowest_index_neighbor(labelled, a, b)
+        n_b = _lowest_index_neighbor(labelled, b, a)
+        if n_a is None or n_b is None:
+            raise ValueError(
+                f"Atropisomer axis {map_a}-{map_b}: each end needs exactly two other neighbours."
+            )
+        begin_neighbor, end_neighbor = (n_a, n_b) if bond.GetBeginAtomIdx() == a else (n_b, n_a)
+        bond.SetStereoAtoms(begin_neighbor, end_neighbor)
+        bond.SetStereo(Chem.BondStereo.STEREOATROPCW)
+        helicity = _axis_helicity(labelled, bond.GetIdx())
+        if helicity is None:
+            raise ValueError(f"Atropisomer axis {map_a}-{map_b} is not stereogenic (no CIP P/M).")
+        if helicity != _RA_SA_TO_HELICITY[label]:
+            bond.SetStereo(Chem.BondStereo.STEREOATROPCCW)
+        targets.append((map_a, map_b, bond.GetIdx(), _RA_SA_TO_HELICITY[label]))
+    for map_a, map_b, bond_idx, expected in targets:
+        if _axis_helicity(labelled, bond_idx) != expected:
+            raise ValueError(f"Atropisomer axis {map_a}-{map_b}: could not set helicity {expected}.")
+    return labelled
 
 
 def chiral_constraints_from_references(

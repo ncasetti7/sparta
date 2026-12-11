@@ -1,0 +1,251 @@
+"""Atropisomer axes: R/S labels on the bond, and references signed from the label.
+
+The R/S <-> P/M mapping (Ra = M, Sa = P) is checked against published crystal
+structures of enantiopure BINOL. Each was co-crystallised with
+(R,R)-1,2-cyclohexanediamine, whose two known stereocentres confirm that the
+coordinates are in the correct hand.
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from rdkit import Chem
+from rdkit.Chem import AllChem, rdDetermineBonds
+
+from sparta import cheminformatics
+from sparta.stereochemistry import (
+    atropisomer_axis_value,
+    atropisomer_stereo_matches,
+    atropisomer_stereo_references,
+    label_atropisomer_axes,
+)
+
+DATA = Path(__file__).parent / "data"
+
+# Axis = maps 11-12 (C1-C1').  Ortho atoms: O-bearing C2 (map 2 / 13) and C8a (10 / 21).
+BINOL = "[OH:1][c:2]1[cH:3][cH:4][c:5]2[cH:6][cH:7][cH:8][cH:9][c:10]2[c:11]1-[c:12]1[c:13]([OH:14])[cH:15][cH:16][c:17]2[cH:18][cH:19][cH:20][cH:21][c:22]12"
+BINOL_AXIS = (11, 12)
+DACH = "NC1CCCCC1N"
+
+
+def _mirror(coords):
+    mirrored = np.array(coords, dtype=float)
+    mirrored[:, 0] *= -1.0
+    return mirrored
+
+
+def _crystal_fragments(path):
+    """Return the crystal's heavy-atom fragments with bond orders from templates."""
+    raw = Chem.MolFromXYZFile(str(path))
+    rdDetermineBonds.DetermineConnectivity(raw)
+    templates = [Chem.MolFromSmiles(BINOL), Chem.MolFromSmiles(DACH)]
+    out = {}
+    for frag in Chem.GetMolFrags(raw, asMols=True, sanitizeFrags=False):
+        heavy = Chem.RemoveHs(frag, sanitize=False)
+        for name, template in zip(("binol", "dach"), templates):
+            if template.GetNumAtoms() == heavy.GetNumAtoms():
+                out[name] = AllChem.AssignBondOrdersFromTemplate(template, heavy)
+    return out
+
+
+def _binol_crystal_coords(path):
+    """Crystal coordinates of BINOL, in the atom order of the mapped BINOL SMILES."""
+    frags = _crystal_fragments(path)
+    dach = Chem.Mol(frags["dach"])
+    Chem.AssignStereochemistryFrom3D(dach)
+    labels = [a.GetProp("_CIPCode") for a in dach.GetAtoms() if a.HasProp("_CIPCode")]
+    assert labels == ["R", "R"], "co-crystallised (R,R)-diamine fixes the hand"
+
+    template = Chem.MolFromSmiles(BINOL)
+    binol = frags["binol"]
+    match = binol.GetSubstructMatch(template)
+    assert len(match) == template.GetNumAtoms()
+    positions = binol.GetConformer().GetPositions()
+    return np.array([positions[match[i]] for i in range(template.GetNumAtoms())])
+
+
+def _labelled(smiles, axis, label):
+    return label_atropisomer_axes(Chem.MolFromSmiles(smiles), {axis: label})
+
+
+class TestCrystalStructureMapping:
+    """Gate for Ra = M / Sa = P: real (R)- and (S)-BINOL geometries."""
+
+    @pytest.mark.parametrize(
+        "path, label, other",
+        [
+            (DATA / "cod_2008095_R_binol.xyz", "R", "S"),
+            (DATA / "cod_2008096_S_binol.xyz", "S", "R"),
+        ],
+    )
+    def test_label_matches_published_geometry_and_not_its_mirror(self, path, label, other):
+        coords = _binol_crystal_coords(path)
+        refs = atropisomer_stereo_references(_labelled(BINOL, BINOL_AXIS, label), coords)
+        wrong = atropisomer_stereo_references(_labelled(BINOL, BINOL_AXIS, other), coords)
+
+        assert len(refs) == 1
+        # Independent CIP check: Ra is M (negative high-priority torsion), Sa is P.
+        a, b = (i - 1 for i in BINOL_AXIS)
+        torsion = _oxygen_ortho_torsion(Chem.MolFromSmiles(BINOL), coords, a, b)
+        assert (torsion < 0.0) == (label == "R")
+        assert atropisomer_stereo_matches(coords, refs)
+        assert not atropisomer_stereo_matches(_mirror(coords), refs)
+        assert not atropisomer_stereo_matches(coords, wrong)
+
+    def test_label_gives_cip_helicity(self):
+        """Ra is reported by RDKit's CIP labeler as M, Sa as P."""
+        r = _labelled(BINOL, BINOL_AXIS, "R")
+        s = _labelled(BINOL, BINOL_AXIS, "S")
+        bond_r = r.GetBondBetweenAtoms(10, 11)
+        bond_s = s.GetBondBetweenAtoms(10, 11)
+        assert bond_r.GetStereo() != bond_s.GetStereo()
+        from rdkit.Chem import rdCIPLabeler
+
+        for mol, expected in ((r, "M"), (s, "P")):
+            copy = Chem.Mol(mol)
+            for atom in copy.GetAtoms():
+                atom.SetAtomMapNum(0)
+            rdCIPLabeler.AssignCIPLabels(copy)
+            assert copy.GetBondBetweenAtoms(10, 11).GetProp("_CIPCode") == expected
+
+
+def _mapped(smiles):
+    mol = Chem.MolFromSmiles(smiles)
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(atom.GetIdx() + 1)
+    return Chem.MolToSmiles(mol, canonical=False)
+
+
+def _oxygen_ortho_torsion(mol, coords, a, b):
+    """sin of the torsion between the O-bearing ortho carbons on each axis end.
+
+    In BINOL-type axes the ortho carbon carrying oxygen (O,C,C) outranks the ring
+    fusion carbon (C,C,C) by CIP, so this is the high-priority torsion: > 0 is P.
+    """
+
+    def top(atom_idx, partner):
+        others = [n for n in mol.GetAtomWithIdx(atom_idx).GetNeighbors() if n.GetIdx() != partner]
+        with_o = [n.GetIdx() for n in others if any(x.GetSymbol() == "O" for x in n.GetNeighbors())]
+        assert len(with_o) == 1
+        return with_o[0]
+
+    return atropisomer_axis_value(coords, a, b, top(a, b), top(b, a))
+
+
+# 3,3'-Ph2-BINOL phosphoric acid: the axis sits inside the 7-membered O-P-O ring.
+CPA = _mapped("OP1(=O)Oc2c(-c3ccccc3)cc3ccccc3c2-c2c(O1)c(-c1ccccc1)cc1ccccc21")
+CPA_AXIS = (20, 21)
+
+
+class TestRingAxis:
+    def test_cpa_axis_is_the_binaphthyl_bond(self):
+        mol = Chem.MolFromSmiles(CPA)
+        a, b = (i - 1 for i in CPA_AXIS)
+        bond = mol.GetBondBetweenAtoms(a, b)
+        assert bond is not None and bond.IsInRingSize(7)
+        assert {n.GetSymbol() for n in mol.GetAtomWithIdx(a).GetNeighbors()} == {"C"}
+
+    def test_labels_give_opposite_signs_independent_of_embedding(self):
+        r = Chem.AddHs(_labelled(CPA, CPA_AXIS, "R"))
+        s = _labelled(CPA, CPA_AXIS, "S")
+        cids = AllChem.EmbedMultipleConfs(r, 20, randomSeed=7)
+        a, b = (i - 1 for i in CPA_AXIS)
+
+        expected = []
+        for cid in cids:
+            coords = r.GetConformer(cid).GetPositions()
+            ref_r = atropisomer_stereo_references(r, coords)
+            ref_s = atropisomer_stereo_references(s, coords[: s.GetNumAtoms()])
+            assert len(ref_r) == len(ref_s) == 1
+            assert ref_r[0].sign == -ref_s[0].sign
+            assert ref_r[0].sign == atropisomer_stereo_references(r, r.GetConformer(cids[0]).GetPositions())[0].sign
+            is_m = _oxygen_ortho_torsion(r, coords, a, b) < 0.0
+            assert atropisomer_stereo_matches(coords, ref_r) == is_m
+            expected.append(is_m)
+
+        # ETKDG does not honour a ring axis, so both atropisomers turn up.
+        assert any(expected) and not all(expected)
+
+
+OPEN_CHAIN = {
+    "BINOL": (BINOL, BINOL_AXIS),
+    "dichloro-dimethylbiphenyl": (_mapped("Clc1cccc(C)c1-c1c(Cl)cccc1C"), (8, 9)),
+    "BINOL mono-methyl ether": (_mapped("COc1ccc2ccccc2c1-c1c(O)ccc2ccccc12"), (12, 13)),
+}
+
+
+class TestOpenChainAxes:
+    """ETKDG honours an open-chain label, so the label sign equals the old coords sign."""
+
+    @pytest.mark.parametrize("name", sorted(OPEN_CHAIN))
+    def test_references_match_label_embeddings_only(self, name):
+        smiles, axis = OPEN_CHAIN[name]
+        for label, other in (("R", "S"), ("S", "R")):
+            mol = Chem.AddHs(_labelled(smiles, axis, label))
+            wrong = Chem.AddHs(_labelled(smiles, axis, other))
+            cids = list(AllChem.EmbedMultipleConfs(mol, 20, randomSeed=11))
+            assert len(cids) == 20
+            for cid in cids:
+                coords = mol.GetConformer(cid).GetPositions()
+                (ref,) = atropisomer_stereo_references(mol, coords)
+                (wrong_ref,) = atropisomer_stereo_references(wrong, coords)
+                # Same as deriving the sign from the (label-honouring) conformer.
+                assert ref.sign == np.sign(ref.value)
+                assert ref.axis == tuple(i - 1 for i in axis)
+                assert atropisomer_stereo_matches(coords, [ref])
+                assert not atropisomer_stereo_matches(coords, [wrong_ref])
+
+
+class TestLabelling:
+    def test_unmapped_mol_falls_back_to_index_plus_one(self):
+        unmapped = Chem.MolFromSmiles(BINOL)
+        for atom in unmapped.GetAtoms():
+            atom.SetAtomMapNum(0)
+        by_index = label_atropisomer_axes(unmapped, {BINOL_AXIS: "R"})
+        by_map = _labelled(BINOL, BINOL_AXIS, "R")
+        a, b = (i - 1 for i in BINOL_AXIS)
+        assert by_index.GetBondBetweenAtoms(a, b).GetStereo() == by_map.GetBondBetweenAtoms(a, b).GetStereo()
+
+    def test_make_mol_with_explicit_hs_is_labelled_by_map(self):
+        mol = cheminformatics.make_mol(Chem.MolToSmiles(Chem.AddHs(Chem.MolFromSmiles(BINOL)), canonical=False))
+        labelled = label_atropisomer_axes(mol, {BINOL_AXIS: "R"})
+        (ref,) = atropisomer_stereo_references(labelled, np.zeros((mol.GetNumAtoms(), 3)))
+        assert ref.axis == (10, 11)
+
+    def test_unlabelled_axis_is_left_alone_and_input_not_mutated(self):
+        mol = Chem.MolFromSmiles(BINOL)
+        out = label_atropisomer_axes(mol, {BINOL_AXIS: None})
+        for m in (mol, out):
+            assert m.GetBondBetweenAtoms(10, 11).GetStereo() == Chem.BondStereo.STEREONONE
+        label_atropisomer_axes(mol, {BINOL_AXIS: "S"})
+        assert mol.GetBondBetweenAtoms(10, 11).GetStereo() == Chem.BondStereo.STEREONONE
+
+    def test_missing_map_in_mapped_mol_is_refused_not_guessed(self):
+        partly_mapped = Chem.MolFromSmiles(BINOL)
+        partly_mapped.GetAtomWithIdx(11).SetAtomMapNum(0)  # map 12 is gone
+        with pytest.raises(ValueError):
+            label_atropisomer_axes(partly_mapped, {BINOL_AXIS: "R"})
+
+    @pytest.mark.parametrize(
+        "axes",
+        [
+            {(1, 2): "R"},  # O-C: terminal O
+            {BINOL_AXIS: "X"},
+            {(11, 99): "R"},
+            {(2, 11): "R"},  # aromatic ring bond
+        ],
+    )
+    def test_bad_axes_are_refused(self, axes):
+        with pytest.raises(ValueError):
+            label_atropisomer_axes(Chem.MolFromSmiles(BINOL), axes)
+
+    def test_coords_disagreeing_with_label_are_logged_and_label_wins(self, capsys, monkeypatch):
+        coords = _binol_crystal_coords(DATA / "cod_2008095_R_binol.xyz")
+        mol = _labelled(BINOL, BINOL_AXIS, "R")
+        monkeypatch.setenv("SPARTA_STEREO_DEBUG", "1")
+        (ref,) = atropisomer_stereo_references(mol, _mirror(coords))
+        assert "using the label" in capsys.readouterr().out
+        assert ref.margin > 0.0
+        assert atropisomer_stereo_matches(coords, [ref], require_margin=True)
+        assert not atropisomer_stereo_matches(_mirror(coords), [ref])
