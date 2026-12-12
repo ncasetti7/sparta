@@ -119,6 +119,7 @@ rxn.top_k_conformers    # the top-k subset passed to iterative alignment
 | `score_cap` | `float` or `None` | `3.0` | Drop pairs scoring worse than this multiple of the best score before selection |
 | `stereo_debug` | `bool` | `False` | Print opt-in stereochemistry reference and signed-volume diagnostics |
 | `n_workers` | `int` | `1` | Default worker processes for method calls when `n_workers` is not passed explicitly |
+| `atropisomer_axes` | `dict` or `None` | `None` | Declared atropisomer axes `{(map_a, map_b): "R" \| "S" \| None}` by atom-map number; see [Declared atropisomer axes](#declared-atropisomer-axes) |
 
 ### Catalyst tethering and conformer coverage
 
@@ -158,6 +159,49 @@ map numbers do not affect CIP labels.
 For implementation details, debugging guidance, and extension notes for broader
 stereochemistry, see [`docs/STEREOCHEMISTRY.md`](docs/STEREOCHEMISTRY.md).
 
+#### Declared atropisomer axes
+
+An axis inside a ring, such as a chiral phosphoric acid's BINOL axis, cannot be
+written in SMILES: RDKit drops its CXSMILES/molblock label when reading it back, and
+ETKDG embeds either atropisomer whatever the label says. Declare such axes by atom-map
+number instead:
+
+```python
+from sparta import Reaction
+from sparta.stereochemistry import parse_atropisomer_axes
+
+axes = parse_atropisomer_axes("25-26:R; 40-41")   # {(25, 26): "R", (40, 41): None}
+rxn = Reaction(reactant_smiles, product_smiles, atropisomer_axes=axes)
+```
+
+- `parse_atropisomer_axes(raw)` reads the string format: `map_a-map_b` with an
+  optional `:R` / `:S` (either case), entries separated by `;`. Empty or `None` gives
+  `None`. A malformed entry, or an axis given twice in either direction, raises
+  `ValueError`.
+- `label_atropisomer_axes(mol, axes)` returns a copy of `mol` with each labelled axis
+  set on its bond. Atoms are found by atom-map number, or by index `map - 1` in an
+  unmapped mol. R/S means Ra/Sa, mapped onto RDKit's CIP helicity as **Ra = M, Sa = P**
+  (checked against (R)- and (S)-BINOL crystal structures). Unlabelled (`None`) axes are
+  left unset.
+- `cheminformatics.make_mol(smi, axes=None)` labels the axes after renumbering atoms by
+  map number. `Reaction(..., atropisomer_axes=)` applies them to every mol it builds
+  from the SMILES. `reactant_atropisomer_refs` / `product_atropisomer_refs` then carry
+  the declared sign for the bounds matrix, iterative alignment, and fragment-scan
+  checks.
+- **Sign from the label:** `atropisomer_stereo_references` takes the expected sign from
+  the bond's CW/CCW label, not from the coordinates it is given. A ring axis therefore
+  no longer depends on which atropisomer conformer 0 happened to embed. The sign is the
+  helicity: -1 = M = Ra, +1 = P = Sa, the same in any mol containing the axis. The
+  coordinates only fill the informational `value` / `angle` fields.
+- `Reaction` refuses a declared axis whose atoms are missing on either side, or whose
+  atoms or ortho neighbours change bonds in the reaction. Axes formed or broken by the
+  reaction are not supported. A labelled axis must also be a single bond with exactly two
+  other neighbours at each end and a CIP P/M label.
+- An unlabelled axis gets no reference and is not checked. Undeclared axes are not
+  detected.
+- Conformers with the wrong ring-axis atropisomer are rejected, not repaired
+  (`correct_atropisomer_stereochemistry` skips ring axes).
+
 ### `run_iterative_alignment` parameters
 
 | Parameter | Default | Description |
@@ -194,6 +238,7 @@ per-reaction when present (they override the global config for that row):
 |--------|-------------|
 | `catalyst_atoms` | Space/semicolon-separated atom indices naming the catalyst, e.g. `7 8 9` |
 | `tether_anchor` | One or more catalyst atom indices to tether, e.g. `7` or `7 9 11` (overrides `tether_mode`) |
+| `atropisomer_axes` | Declared atropisomer axes by atom-map number, e.g. `25-26:R; 40-41` (see [Declared atropisomer axes](#declared-atropisomer-axes)); overrides `--atropisomer-axes` / the config key |
 
 ### Basic usage
 
@@ -246,7 +291,8 @@ CLI flags override config file values. All keys are optional.
     "propagation_step_size": 2.0,
     "max_iterations": 40,
     "objective": "barrier",
-    "d_power": 4
+    "d_power": 4,
+    "atropisomer_axes": ""
 }
 ```
 
@@ -290,6 +336,8 @@ options:
   --max-iterations INT        Max NEB+propagation iterations [default: 40]
   --objective {barrier,total} Optimisation objective [default: barrier]
   --d-power INT               IDPP distance exponent [default: 4]
+  --atropisomer-axes AXES     Default declared atropisomer axes, e.g. '25-26:R; 40-41';
+                              a row's atropisomer_axes column overrides it
 
   --save-conformers           Save best XYZ conformer pair per reaction
   --conformer-dir DIR         Directory for XYZ files [default: conformers]
