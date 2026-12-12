@@ -303,7 +303,8 @@ class TestReactionAxes:
         biaryl = Chem.MolFromSmiles(OPEN_CHAIN["dichloro-dimethylbiphenyl"][0])
         biaryl.GetBondBetweenAtoms(7, 8).SetStereo(Chem.BondStereo.STEREOATROPCW)
         cx = Chem.MolToCXSmiles(biaryl)
-        # Recorded from faa169d, before atropisomer_axes existed.
+        # Recorded from faa169d, before atropisomer_axes existed. (1, 9) are the
+        # C-Cl ortho carbons, so the CIP descriptor choice left these unchanged.
         before = dict(axis=(7, 8), descriptor_atoms=(1, 9), label="CW", sign=1.0)
         for axes in (None, {}):
             rxn = Reaction(cx, cx, atropisomer_axes=axes)
@@ -419,3 +420,55 @@ class TestAxisAwayFromReaction:
         rxn = Reaction(self.META_REACTANT, self.META_PRODUCT, atropisomer_axes={BIARYL_AXIS: "R"})
         assert rxn.changing_bonds
         assert len(rxn.reactant_atropisomer_refs) == 1
+
+
+# Small 6,6'-dimethyl-3,3'-diphenyl biphenol phosphoric acid (autocats Stage 2 catalyst).
+SMALL_CPA = "O=P1(O)Oc2c(-c3ccccc3)ccc(C)[c:1]2-[c:2]2c(C)ccc(-c4ccccc4)c2O1"
+
+
+# Legacy CIP ranks put propenyl above CH(CH3)CH=CH2 on axis end 13; true CIP
+# (duplicate atoms rank below H) reverses that. Axis maps 13-14.
+LEGACY_CIP_DISAGREES = (_mapped("C(C)=Cc1cccc(C(C)C=C)c1-c1c(C(C)=C)cccc1C(C)C=C"), (13, 14))
+
+
+def _axis_case(name):
+    if name == "CPA":
+        return CPA, CPA_AXIS
+    if name == "legacy CIP disagrees":
+        return LEGACY_CIP_DISAGREES
+    return OPEN_CHAIN[name]
+
+
+class TestCanonicalDescriptor:
+    """A reference's (descriptor_atoms, sign) depends only on the molecule, not on its neighbours."""
+
+    @pytest.mark.parametrize("name", ["BINOL", "dichloro-dimethylbiphenyl", "CPA", "legacy CIP disagrees"])
+    @pytest.mark.parametrize("label", ["R", "S"])
+    def test_same_reference_alone_and_after_combine_mols(self, name, label):
+        smiles, axis = _axis_case(name)
+        mol = _labelled(smiles, axis, label)
+        (alone,) = atropisomer_stereo_references(mol, np.zeros((mol.GetNumAtoms(), 3)))
+        for other in (Chem.MolFromSmiles(SMALL_CPA), Chem.MolFromSmiles("C=C.Br")):
+            combined = Chem.CombineMols(other, mol)
+            off = other.GetNumAtoms()
+            (ref,) = atropisomer_stereo_references(combined, np.zeros((combined.GetNumAtoms(), 3)))
+            assert tuple(i - off for i in ref.axis) == alone.axis
+            assert tuple(i - off for i in ref.descriptor_atoms) == alone.descriptor_atoms
+            assert ref.sign == alone.sign
+
+    @pytest.mark.parametrize(
+        "name", ["BINOL", "dichloro-dimethylbiphenyl", "BINOL mono-methyl ether", "CPA", "legacy CIP disagrees"]
+    )
+    def test_ra_is_always_negative_whatever_the_atom_order(self, name):
+        """Sign is the high-priority torsion's: Ra = M = -1, Sa = P = +1 (crystal-gated above)."""
+        smiles, axis = _axis_case(name)
+        base = Chem.MolFromSmiles(smiles)
+        rng = np.random.default_rng(0)
+        for _ in range(8):
+            # Atom maps travel with the atoms, so the label still names the same axis.
+            order = [int(i) for i in rng.permutation(base.GetNumAtoms())]
+            shuffled = Chem.RenumberAtoms(base, order)
+            for label, expected in (("R", -1.0), ("S", 1.0)):
+                mol = label_atropisomer_axes(shuffled, {axis: label})
+                (ref,) = atropisomer_stereo_references(mol, np.zeros((mol.GetNumAtoms(), 3)))
+                assert ref.sign == expected

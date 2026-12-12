@@ -42,7 +42,13 @@ class AlkeneStereoReference:
 
 @dataclass(frozen=True)
 class AtropisomerStereoReference:
-    """Reference geometry for one defined atropisomeric axis."""
+    """
+    Reference geometry for one defined atropisomeric axis.
+
+    ``descriptor_atoms`` are one ortho neighbour of each axis end, chosen by CIP
+    priority so that ``sign`` is the helicity: -1 is M (Ra), +1 is P (Sa), in any
+    mol that contains the molecule.
+    """
 
     bond_index: int
     axis: Tuple[int, int]
@@ -252,12 +258,58 @@ def _lowest_index_neighbor(mol: Chem.Mol, atom: int, partner: int) -> int | None
     Returns None unless there are exactly two, since the CW/CCW sign rule assumes
     a planar axis atom with one ortho neighbour on each side of the axis.
     """
+    ortho = _ortho_neighbors(mol, atom, partner)
+    return min(ortho) if ortho else None
+
+
+def _ortho_neighbors(mol: Chem.Mol, atom: int, partner: int) -> Tuple[int, int] | None:
+    """Return the two neighbours of axis atom ``atom`` other than ``partner``, else None."""
     others = [
         neighbor.GetIdx()
         for neighbor in mol.GetAtomWithIdx(atom).GetNeighbors()
         if neighbor.GetIdx() != partner
     ]
-    return min(others) if len(others) == 2 else None
+    return (others[0], others[1]) if len(others) == 2 else None
+
+
+def _higher_priority_ortho_neighbor(
+    mol: Chem.Mol, atom: int, partner: int, ranks: Sequence[int]
+) -> int | None:
+    """
+    Return the higher-CIP-rank of the two neighbours of ``atom`` other than ``partner``.
+
+    Returns None on a tie, which means this axis end is not stereogenic, or when
+    there are not exactly two such neighbours (see :func:`_lowest_index_neighbor`).
+    """
+    ortho = _ortho_neighbors(mol, atom, partner)
+    if ortho is None or ranks[ortho[0]] == ranks[ortho[1]]:
+        return None
+    return max(ortho, key=lambda idx: ranks[idx])
+
+
+_CIP_LABELER_MAX_ITERATIONS = 1_250_000  # about one second, per RDKit's docs
+
+
+def _true_cip_helicity_sign(stereo_mol: Chem.Mol, bond_idx: int) -> float | None:
+    """
+    Return -1 for M or +1 for P from RDKit's true-CIP labeler, else None.
+
+    ``stereo_mol`` must already be map-stripped. None when the labeler gives no
+    label or gives up on a highly symmetric structure.
+    """
+    labelled = Chem.Mol(stereo_mol)
+    try:
+        rdCIPLabeler.AssignCIPLabels(
+            labelled,
+            atomsToLabel=[],
+            bondsToLabel=[bond_idx],
+            maxRecursiveIterations=_CIP_LABELER_MAX_ITERATIONS,
+        )
+    except RuntimeError:
+        return None
+    bond = labelled.GetBondWithIdx(bond_idx)
+    code = bond.GetProp("_CIPCode") if bond.HasProp("_CIPCode") else None
+    return {"M": -1.0, "P": 1.0}.get(code)
 
 
 def _atropisomer_label_sign(
@@ -306,6 +358,13 @@ def atropisomer_stereo_references(
     an embedder happened to produce. This matters for axes inside rings, where
     ETKDG does not honour the label.
 
+    The descriptor atoms are the higher-CIP-rank ortho neighbour on each axis end
+    (``Chem.ComputeAtomCIPRanks``), so ``sign`` is -1 for M (Ra) and +1 for P (Sa)
+    whatever the atom order or other fragments. An end whose two ortho
+    neighbours tie is not stereogenic and gives no reference. Those legacy ranks
+    approximate CIP, so the sign is checked against RDKit's true-CIP P/M label
+    for the bond; where they disagree, the b-end descriptor atom is swapped.
+
     ``coords`` (or the mol's conformer) only fills the informational
     ``value``/``angle`` fields and sets ``margin``, which is half of ``|value|``.
     The mirror image has the same ``|value|``, so the margin is still sensible
@@ -316,6 +375,9 @@ def atropisomer_stereo_references(
     """
     stereo_mol = _unmapped_stereo_copy(mol)
     Chem.AssignStereochemistry(stereo_mol, force=True, cleanIt=True)
+    # AssignStereochemistry leaves _CIPRank unset unless it finds other stereo, so
+    # rank explicitly. One molecule's ranks keep their order whatever shares the mol.
+    ranks = Chem.ComputeAtomCIPRanks(stereo_mol)
     try:
         stereo_infos = Chem.FindPotentialStereo(stereo_mol, cleanIt=True, flagPossible=True)
     except RuntimeError:
@@ -343,14 +405,19 @@ def atropisomer_stereo_references(
             continue
         a = bond.GetBeginAtomIdx()
         b = bond.GetEndAtomIdx()
-        left = [idx for idx in controlling if stereo_mol.GetBondBetweenAtoms(a, idx) is not None]
-        right = [idx for idx in controlling if stereo_mol.GetBondBetweenAtoms(b, idx) is not None]
-        if not left or not right:
+        i = _higher_priority_ortho_neighbor(stereo_mol, a, b, ranks)
+        j = _higher_priority_ortho_neighbor(stereo_mol, b, a, ranks)
+        if i is None or j is None:
             continue
-        i, j = left[0], right[0]
         sign = _atropisomer_label_sign(stereo_mol, bond, (i, j))
         if sign is None:
             continue
+        # Legacy ranks approximate CIP. Where true CIP disagrees on one end, the
+        # sign would be the wrong helicity, so swap the b-end descriptor atom.
+        helicity_sign = _true_cip_helicity_sign(stereo_mol, bond_idx)
+        if helicity_sign is not None and helicity_sign != sign:
+            j = next(idx for idx in _ortho_neighbors(stereo_mol, b, a) if idx != j)
+            sign = -sign
         angle = _dihedral_angle(positions, i, a, b, j)
         value = float(np.sin(angle))
         label = "CW" if stereo == Chem.BondStereo.STEREOATROPCW else "CCW"

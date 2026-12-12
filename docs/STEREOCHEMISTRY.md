@@ -245,13 +245,21 @@ Reference extraction:
 3. Use `Chem.FindPotentialStereo(...)` to find specified
    `Bond_Atropisomer` elements.
 4. Store the RDKit controlling atoms and the axis bond.
-5. Compute a signed axial descriptor as the sine of a dihedral through one
-   controlling atom on each side of the axis.
-6. Store the sign and RDKit CW/CCW label from the reference conformer.
+5. On each axis end, choose the higher-CIP-rank ortho neighbour
+   (`Chem.ComputeAtomCIPRanks`) as the descriptor atom. An end whose two ortho
+   neighbours tie is not stereogenic, and the axis gets no reference. Those
+   ranks approximate CIP, so the resulting sign is checked against RDKit's
+   true-CIP P/M label (`rdCIPLabeler`). On a disagreement, the descriptor atom
+   on the bond's end-atom side is swapped for its other ortho neighbour.
+6. Take the sign from the bond's CW/CCW label, and compute the axial descriptor
+   as the sine of the dihedral through the two descriptor atoms.
 
-Maintaining the descriptor sign maintains the reference axial handedness for the
-chosen graph and coordinate convention. Product conformers that mismatch the
-target atropisomer sign are currently rejected rather than repaired. A future
+The sign is therefore the helicity: -1 is M (Ra) and +1 is P (Sa). It does not
+depend on atom order or on other fragments in the mol, so references built on
+different mols compare directly.
+
+Product conformers that mismatch the target atropisomer sign are currently
+rejected rather than repaired. A future
 repair path should explicitly rotate an appropriate separable fragment around
 the single-bond axis and then re-relax, while respecting the fact that this is an
 actual atropisomer interconversion coordinate.
