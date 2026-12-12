@@ -245,16 +245,16 @@ Reference extraction:
 3. Use `Chem.FindPotentialStereo(...)` to find specified
    `Bond_Atropisomer` elements.
 4. Store the RDKit controlling atoms and the axis bond.
-5. On each axis end, choose the higher-CIP-rank ortho neighbour
-   (`Chem.ComputeAtomCIPRanks`) as the descriptor atom. An end whose two ortho
-   neighbours tie is not stereogenic, and the axis gets no reference. Those
-   ranks approximate CIP, so the resulting sign is checked against RDKit's
-   true-CIP P/M label (`rdCIPLabeler`). On a disagreement, the descriptor atom
-   on the bond's end-atom side is swapped for its other ortho neighbour.
+5. Choose one descriptor atom per axis end: the begin atom's lowest-index
+   ortho neighbour, and whichever of the end atom's two ortho neighbours makes
+   the CW/CCW label's sign match RDKit's true-CIP P/M label (`rdCIPLabeler`).
+   The torsion between the two low-priority ortho atoms has the same sign as
+   between the two high-priority ones, so this pair is both-high or both-low.
 6. Take the sign from the bond's CW/CCW label, and compute the axial descriptor
    as the sine of the dihedral through the two descriptor atoms.
 
-The sign is therefore the helicity: -1 is M (Ra) and +1 is P (Sa). It does not
+If the labeler gives no label, the lowest-index pair is kept: the check still
+works, but the sign is not canonical. Otherwise the sign is the helicity: -1 is M (Ra) and +1 is P (Sa). It does not
 depend on atom order or on other fragments in the mol, so references built on
 different mols compare directly.
 

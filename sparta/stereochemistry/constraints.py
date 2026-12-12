@@ -45,9 +45,9 @@ class AtropisomerStereoReference:
     """
     Reference geometry for one defined atropisomeric axis.
 
-    ``descriptor_atoms`` are one ortho neighbour of each axis end, chosen by CIP
-    priority so that ``sign`` is the helicity: -1 is M (Ra), +1 is P (Sa), in any
-    mol that contains the molecule.
+    ``descriptor_atoms`` are one ortho neighbour of each axis end, both of high or
+    both of low CIP priority, so ``sign`` is the helicity: -1 is M (Ra), +1 is P
+    (Sa), in any mol that contains the molecule.
     """
 
     bond_index: int
@@ -272,21 +272,6 @@ def _ortho_neighbors(mol: Chem.Mol, atom: int, partner: int) -> Tuple[int, int] 
     return (others[0], others[1]) if len(others) == 2 else None
 
 
-def _higher_priority_ortho_neighbor(
-    mol: Chem.Mol, atom: int, partner: int, ranks: Sequence[int]
-) -> int | None:
-    """
-    Return the higher-CIP-rank of the two neighbours of ``atom`` other than ``partner``.
-
-    Returns None on a tie, which means this axis end is not stereogenic, or when
-    there are not exactly two such neighbours (see :func:`_lowest_index_neighbor`).
-    """
-    ortho = _ortho_neighbors(mol, atom, partner)
-    if ortho is None or ranks[ortho[0]] == ranks[ortho[1]]:
-        return None
-    return max(ortho, key=lambda idx: ranks[idx])
-
-
 _CIP_LABELER_MAX_ITERATIONS = 1_250_000  # about one second, per RDKit's docs
 
 
@@ -358,12 +343,13 @@ def atropisomer_stereo_references(
     an embedder happened to produce. This matters for axes inside rings, where
     ETKDG does not honour the label.
 
-    The descriptor atoms are the higher-CIP-rank ortho neighbour on each axis end
-    (``Chem.ComputeAtomCIPRanks``), so ``sign`` is -1 for M (Ra) and +1 for P (Sa)
-    whatever the atom order or other fragments. An end whose two ortho
-    neighbours tie is not stereogenic and gives no reference. Those legacy ranks
-    approximate CIP, so the sign is checked against RDKit's true-CIP P/M label
-    for the bond; where they disagree, the b-end descriptor atom is swapped.
+    The descriptor atoms are one ortho neighbour per axis end, both of high or
+    both of low CIP priority, so ``sign`` is the helicity: -1 for M (Ra), +1 for
+    P (Sa), whatever the atom order or other fragments. ``i`` is ``a``'s
+    lowest-index ortho neighbour, and ``j`` is whichever of ``b``'s makes the
+    label sign match RDKit's true-CIP P/M label (``rdCIPLabeler``). If the
+    labeler gives no label, the lowest-index pair is kept, and the sign is still a
+    valid check but no longer canonical.
 
     ``coords`` (or the mol's conformer) only fills the informational
     ``value``/``angle`` fields and sets ``margin``, which is half of ``|value|``.
@@ -375,9 +361,6 @@ def atropisomer_stereo_references(
     """
     stereo_mol = _unmapped_stereo_copy(mol)
     Chem.AssignStereochemistry(stereo_mol, force=True, cleanIt=True)
-    # AssignStereochemistry leaves _CIPRank unset unless it finds other stereo, so
-    # rank explicitly. One molecule's ranks keep their order whatever shares the mol.
-    ranks = Chem.ComputeAtomCIPRanks(stereo_mol)
     try:
         stereo_infos = Chem.FindPotentialStereo(stereo_mol, cleanIt=True, flagPossible=True)
     except RuntimeError:
@@ -405,15 +388,14 @@ def atropisomer_stereo_references(
             continue
         a = bond.GetBeginAtomIdx()
         b = bond.GetEndAtomIdx()
-        i = _higher_priority_ortho_neighbor(stereo_mol, a, b, ranks)
-        j = _higher_priority_ortho_neighbor(stereo_mol, b, a, ranks)
+        i = _lowest_index_neighbor(stereo_mol, a, b)
+        j = _lowest_index_neighbor(stereo_mol, b, a)
         if i is None or j is None:
             continue
         sign = _atropisomer_label_sign(stereo_mol, bond, (i, j))
-        if sign is None:
-            continue
-        # Legacy ranks approximate CIP. Where true CIP disagrees on one end, the
-        # sign would be the wrong helicity, so swap the b-end descriptor atom.
+        # Make the sign the helicity: swap j for b's other ortho atom unless (i, j)
+        # is already a both-high or both-low CIP pair. Without a CIP label, keep
+        # the lowest-index pair: still a valid check, but not canonical.
         helicity_sign = _true_cip_helicity_sign(stereo_mol, bond_idx)
         if helicity_sign is not None and helicity_sign != sign:
             j = next(idx for idx in _ortho_neighbors(stereo_mol, b, a) if idx != j)
