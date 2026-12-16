@@ -297,20 +297,17 @@ class TestReactionAxes:
         assert rxn.reactant_atropisomer_refs == []
         assert rxn.product_atropisomer_refs == []
 
-    def test_no_axes_keeps_smiles_labels_unchanged(self):
+    def test_smiles_labels_without_axes_give_no_reference(self):
+        # Only atropisomer_axes declares an axis; a CXSMILES wU/wD label is ignored.
         from sparta import Reaction
 
         biaryl = Chem.MolFromSmiles(OPEN_CHAIN["dichloro-dimethylbiphenyl"][0])
         biaryl.GetBondBetweenAtoms(7, 8).SetStereo(Chem.BondStereo.STEREOATROPCW)
         cx = Chem.MolToCXSmiles(biaryl)
-        # Recorded from faa169d, before atropisomer_axes existed. (1, 9) are the
-        # C-Cl ortho carbons, so the CIP descriptor choice left these unchanged.
-        before = dict(axis=(7, 8), descriptor_atoms=(1, 9), label="CW", sign=1.0)
         for axes in (None, {}):
             rxn = Reaction(cx, cx, atropisomer_axes=axes)
-            for refs in (rxn.reactant_atropisomer_refs, rxn.product_atropisomer_refs):
-                (ref,) = refs
-                assert {k: getattr(ref, k) for k in before} == before
+            assert rxn.reactant_atropisomer_refs == []
+            assert rxn.product_atropisomer_refs == []
         assert _cpa_reaction(None).reactant_atropisomer_refs == []
 
     def test_axis_missing_on_one_side_is_refused_naming_the_side(self):

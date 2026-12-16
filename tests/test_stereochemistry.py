@@ -52,10 +52,16 @@ def _atropisomer_smiles(stereo=Chem.BondStereo.STEREOATROPCW):
     return Chem.MolToCXSmiles(mol)
 
 
-def _atropisomer_mol(stereo=Chem.BondStereo.STEREOATROPCW):
-    smiles = _atropisomer_smiles(stereo)
-    mol = cheminformatics.make_mol(smiles)
-    return cheminformatics.generate_conformer(mol, smiles, seed=0)
+_BIARYL_SMILES = (
+    "[Cl:1][c:2]1[cH:3][cH:4][c:5]([Cl:6])[c:7](-[c:8]2[cH:9][c:10]([Cl:11])[cH:12][cH:13][c:14]2[Cl:15])[cH:16]1"
+)
+
+
+def _atropisomer_mol(label="S"):
+    """The tetrachlorobiphenyl with its 7-8 axis declared ``label`` (no CXSMILES)."""
+    axes = {(7, 8): label}
+    mol = cheminformatics.make_mol(_BIARYL_SMILES, axes)
+    return cheminformatics.generate_conformer(mol, _BIARYL_SMILES, seed=0, axes=axes)
 
 
 def _reaction_intermolecular_refs(rxn):
@@ -254,26 +260,38 @@ class TestAtropisomerStereoReferences:
 
         assert len(atrop_bonds) == 1
 
+    def test_cxsmiles_label_without_declared_axis_gives_no_reference(self):
+        mol = cheminformatics.generate_conformer(
+            cheminformatics.make_mol(_atropisomer_smiles()), _atropisomer_smiles(), seed=0)
+
+        assert atropisomer_stereo_references(mol) == []
+
+    def test_declared_axis_keeps_its_reference_after_pickling(self):
+        import pickle
+
+        mol = _atropisomer_mol("S")
+
+        (ref,) = atropisomer_stereo_references(pickle.loads(pickle.dumps(mol)))
+        (expected,) = atropisomer_stereo_references(mol)
+        fields = ("axis", "descriptor_atoms", "label", "sign")
+        assert [getattr(ref, f) for f in fields] == [getattr(expected, f) for f in fields]
+
     def test_extracts_atropisomer_reference_and_descriptor(self):
-        mol = _atropisomer_mol()
+        mol = _atropisomer_mol("S")
         refs = atropisomer_stereo_references(mol)
 
         assert len(refs) == 1
-        assert refs[0].label == "CW"
+        assert refs[0].sign == 1.0  # Sa = P
         assert refs[0].axis == (6, 7)
         assert len(refs[0].controlling_atoms) == 4
         assert abs(refs[0].value) > 0.5
 
     def test_opposite_atropisomer_labels_generate_opposite_axis_signs(self):
-        cw = _atropisomer_mol(Chem.BondStereo.STEREOATROPCW)
-        ccw = _atropisomer_mol(Chem.BondStereo.STEREOATROPCCW)
+        (r_ref,) = atropisomer_stereo_references(_atropisomer_mol("R"))
+        (s_ref,) = atropisomer_stereo_references(_atropisomer_mol("S"))
 
-        cw_ref = atropisomer_stereo_references(cw)[0]
-        ccw_ref = atropisomer_stereo_references(ccw)[0]
-
-        assert cw_ref.label == "CW"
-        assert ccw_ref.label == "CCW"
-        assert cw_ref.sign != ccw_ref.sign
+        assert {r_ref.label, s_ref.label} == {"CW", "CCW"}
+        assert (r_ref.sign, s_ref.sign) == (-1.0, 1.0)
 
     def test_atropisomer_mismatch_detects_axis_sign_change(self):
         mol = _atropisomer_mol()
@@ -345,34 +363,6 @@ class TestAtropisomerCorrection:
         rotated = rotate_atoms_around_axis(coords, branch, (4, 5), np.pi)
         assert stereo_matches(rotated, tet_refs)
 
-    def test_product_generation_repairs_product_atropisomer(self):
-        """A reaction whose product is the opposite atropisomer: the pushforward
-        must flip the axis and the corrector must recover it, instead of the
-        pairs being rejected."""
-        reactant = _atropisomer_smiles(Chem.BondStereo.STEREOATROPCW)
-        product = _atropisomer_smiles(Chem.BondStereo.STEREOATROPCCW)
-
-        rxn = Reaction(
-            reactant_smiles=reactant,
-            product_smiles=product,
-            n_conformers=4,
-            n_seeds=1,
-            n_images=3,
-            top_k=4,
-        ).generate_initial_conformers()
-
-        assert rxn.top_k_conformers
-        assert rxn.reactant_atropisomer_refs[0].sign != rxn.product_atropisomer_refs[0].sign
-        assert all(
-            atropisomer_stereo_matches(c["product_coords"], rxn.product_atropisomer_refs)
-            for c in rxn.top_k_conformers
-        )
-        assert all(
-            atropisomer_stereo_matches(c["reactant_coords"], rxn.reactant_atropisomer_refs)
-            for c in rxn.top_k_conformers
-        )
-
-
 class TestIntermolecularStereoPlacement:
     def test_new_interfragment_tetrahedral_center_moves_reactant_fragment(
         self, capsys
@@ -426,41 +416,6 @@ class TestIntermolecularStereoPlacement:
         assert "product pushforward alkene-corrected" not in out
         assert alkene_stereo_matches(
             rxn.top_k_conformers[0]["product_coords"], rxn.product_alkene_refs
-        )
-
-    def test_new_interfragment_atropisomer_rotates_reactant_fragment(self, capsys):
-        product = _atropisomer_smiles(Chem.BondStereo.STEREOATROPCW)
-        product_mol = cheminformatics.make_mol(product)
-        axis = next(
-            bond
-            for bond in product_mol.GetBonds()
-            if bond.GetStereo()
-            in (Chem.BondStereo.STEREOATROPCW, Chem.BondStereo.STEREOATROPCCW)
-        )
-        split = Chem.RWMol(product_mol)
-        split.RemoveBond(axis.GetBeginAtomIdx(), axis.GetEndAtomIdx())
-        reactant = Chem.MolToCXSmiles(split.GetMol())
-        rxn = Reaction(
-            reactant_smiles=reactant,
-            product_smiles=product,
-            n_conformers=1,
-            n_seeds=1,
-            n_images=3,
-            top_k=1,
-            stereo_debug=True,
-        )
-
-        refs = _reaction_intermolecular_refs(rxn)
-        assert refs.atropisomer == tuple(rxn.product_atropisomer_refs)
-
-        rxn.generate_initial_conformers()
-
-        out = capsys.readouterr().out
-        assert "product interfragment-repositioned" in out
-        assert "product pushforward atropisomer-corrected" not in out
-        assert atropisomer_stereo_matches(
-            rxn.top_k_conformers[0]["product_coords"],
-            rxn.product_atropisomer_refs,
         )
 
     def test_intramolecular_new_center_keeps_legacy_correction(self, capsys):

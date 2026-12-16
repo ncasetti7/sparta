@@ -151,7 +151,7 @@ best-scoring distinct pairs).
 
 SPARTA stores separate reactant and product stereochemical references and uses
 coordinate-level checks to keep defined tetrahedral centers, E/Z alkenes, and
-RDKit/CXSMILES atropisomer axes from flipping during product conformer generation
+declared atropisomer axes (`atropisomer_axes`, below) from flipping during product conformer generation
 and iterative alignment. Atom maps are used for coordinate bookkeeping, but
 stereochemical priority is assigned on map-stripped molecule copies so reaction
 map numbers do not affect CIP labels.
@@ -163,8 +163,10 @@ stereochemistry, see [`docs/STEREOCHEMISTRY.md`](docs/STEREOCHEMISTRY.md).
 
 An axis inside a ring, such as a chiral phosphoric acid's BINOL axis, cannot be
 written in SMILES: RDKit drops its CXSMILES/molblock label when reading it back, and
-ETKDG embeds either atropisomer whatever the label says. Declare such axes by atom-map
-number instead:
+ETKDG embeds either atropisomer whatever the label says. Declare axes by atom-map
+number instead. Only declared axes are checked: a CXSMILES `wU`/`wD` label is ignored.
+Axes the reaction forms, breaks or inverts cannot be declared yet, so they are not
+checked:
 
 ```python
 from sparta import Reaction

@@ -30,7 +30,8 @@ Implemented now:
 
 - Tetrahedral stereocenters with defined SMILES stereochemistry.
 - E/Z alkenes with defined SMILES stereochemistry.
-- Atropisomeric axes with defined RDKit/CXSMILES bond stereochemistry.
+- Atropisomeric axes declared through `atropisomer_axes` (CXSMILES `wU`/`wD` labels
+  are ignored; axes a reaction forms, breaks or inverts are not supported yet).
 - Reference extraction from independently embedded reactant and product graphs.
 - Signed-volume constraints for initial product conformer relaxation.
 - Reactant-fragment repositioning when a newly specified tetrahedral, E/Z, or
@@ -233,24 +234,26 @@ angle: float
 margin: float
 ```
 
-RDKit represents atropisomerism as bond stereo. In SMILES workflows this is
-normally serialized through CXSMILES fields such as `|wU:...|` or `|wD:...|`,
-which parse to `BondStereo.STEREOATROPCW` or
-`BondStereo.STEREOATROPCCW`.
+RDKit represents atropisomerism as bond stereo (`BondStereo.STEREOATROPCW` or
+`BondStereo.STEREOATROPCCW`). `label_atropisomer_axes` sets that label on each axis
+declared in `atropisomer_axes` and marks the bond with the
+`sparta_declared_atropisomer` property. Only marked bonds get a reference, so a label
+from anywhere else, such as CXSMILES `|wU:...|`/`|wD:...|`, is ignored. Importing
+SPARTA turns on RDKit's bond-property pickling, so the mark survives worker processes.
 
 Reference extraction:
 
 1. Copy the molecule and clear atom maps.
-2. Assign stereochemistry on the map-stripped copy.
-3. Use `Chem.FindPotentialStereo(...)` to find specified
-   `Bond_Atropisomer` elements.
-4. Store the RDKit controlling atoms and the axis bond.
-5. Choose one descriptor atom per axis end: the begin atom's lowest-index
+2. Take each marked bond with an atropisomer label, read straight off the bond. There
+   is no stereo re-perception first: `AssignStereochemistry(cleanIt=True)` erases the
+   label on an axis inside a ring in some RDKit versions.
+3. Store the axis bond and its four ortho neighbours as controlling atoms.
+4. Choose one descriptor atom per axis end: the begin atom's lowest-index
    ortho neighbour, and whichever of the end atom's two ortho neighbours makes
    the CW/CCW label's sign match RDKit's true-CIP P/M label (`rdCIPLabeler`).
    The torsion between the two low-priority ortho atoms has the same sign as
    between the two high-priority ones, so this pair is both-high or both-low.
-6. Take the sign from the bond's CW/CCW label, and compute the axial descriptor
+5. Take the sign from the bond's CW/CCW label, and compute the axial descriptor
    as the sine of the dihedral through the two descriptor atoms.
 
 If the labeler gives no label, the lowest-index pair is kept: the check still
