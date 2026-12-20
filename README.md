@@ -120,6 +120,7 @@ rxn.top_k_conformers    # the top-k subset passed to iterative alignment
 | `stereo_debug` | `bool` | `False` | Print opt-in stereochemistry reference and signed-volume diagnostics |
 | `n_workers` | `int` | `1` | Default worker processes for method calls when `n_workers` is not passed explicitly |
 | `atropisomer_axes` | `dict` or `None` | `None` | Declared atropisomer axes `{(map_a, map_b): "R" \| "S" \| None}` by atom-map number; see [Declared atropisomer axes](#declared-atropisomer-axes) |
+| `distance_windows` | `list` or `None` | `None` | Pairwise distance windows `(i, j, lower, upper)` in Å by atom index (map number − 1; `upper=None` keeps the existing upper bound), written into both base bounds matrices |
 
 ### Catalyst tethering and conformer coverage
 
@@ -137,6 +138,13 @@ and should cover diverse pose geometries rather than only low-barrier ones.
   one pose per sphere–sphere pair, for broad approach-angle coverage. Set
   `tether_anchor` to one atom index, or a list of atom indices, to sample explicit
   catalyst contact atoms instead.
+- **Distance windows** (`distance_windows`): a list of `(i, j, lower, upper)` in Å,
+  by atom index (map number − 1); `upper=None` keeps the existing upper bound. Each replaces that pair's bounds in both the
+  reactant and the product base bounds matrices before triangle smoothing, so every
+  embed starts with `lower <= d(i, j) <= upper` — e.g. to keep a specific contact
+  between the catalyst and the substrate. Windows stack with the leash (they are
+  written into every tether configuration). If smoothing cannot satisfy them,
+  `Reaction` raises a `ValueError` naming the first window that broke it.
 - **Coverage selection** (`selection="coverage"`, default): `top_k` is chosen by
   farthest-point (max-min) spread in symmetry-aware RMSD space rather than by lowest
   barrier, so the seeds span diverse geometries. A `score_cap` gate first drops the

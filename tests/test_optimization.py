@@ -418,3 +418,21 @@ class TestFindOptimalStretchFactor:
             **FAST_STRETCH_KWARGS,
         )
         assert result is not rxn_for_stretch
+
+    def test_keeps_the_distance_windows(self):
+        windowed = Reaction(
+            reactant_smiles=REACTANT_SMILES,
+            product_smiles=PRODUCT_SMILES,
+            n_conformers=1,
+            n_seeds=1,
+            stretch_factors=1.5,
+            top_k=1,
+            n_images=3,
+            distance_windows=[(0, 3, 2.5, 3.0)],
+        )
+        result = find_optimal_stretch_factor(
+            windowed,
+            start=1.5, step=0.1, max_stretch=1.5,
+            **FAST_STRETCH_KWARGS,
+        )
+        assert result.distance_windows == windowed.distance_windows

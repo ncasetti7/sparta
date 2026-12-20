@@ -834,6 +834,7 @@ def find_optimal_stretch_factor(
             stereo_debug=reaction.stereo_debug,
             n_workers=reaction.n_workers,
             atropisomer_axes=reaction.atropisomer_axes,
+            distance_windows=reaction.distance_windows,
         )
 
         try:

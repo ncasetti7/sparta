@@ -245,3 +245,120 @@ class TestGenerateInitialConformers:
 
         assert len(r.all_conformers) > 0
         assert len(r.top_k_conformers) > 0
+
+
+# ---------------------------------------------------------------------------
+# Pairwise distance windows in the base bounds matrices
+# ---------------------------------------------------------------------------
+
+# Water is a spectator: atom 4 = O (map 5), atoms 5, 6 = its H (maps 6, 7).
+CAT_REACTANT_SMILES = "[F:1][F:2].[Cl:3][Cl:4].[O:5]([H:6])[H:7]"
+CAT_PRODUCT_SMILES = "[F:1][Cl:3].[F:2][Cl:4].[O:5]([H:6])[H:7]"
+F_O_WINDOW = (0, 4, 2.6, 3.0)
+
+
+def _windowed(**kwargs):
+    defaults = dict(
+        reactant_smiles=CAT_REACTANT_SMILES,
+        product_smiles=CAT_PRODUCT_SMILES,
+        n_conformers=2,
+        n_seeds=1,
+        stretch_factors=1.5,
+        top_k=2,
+        n_images=3,
+    )
+    defaults.update(kwargs)
+    return Reaction(**defaults)
+
+
+def _upper(bm, i, j):
+    return bm[min(i, j), max(i, j)]
+
+
+def _lower(bm, i, j):
+    return bm[max(i, j), min(i, j)]
+
+
+class TestDistanceWindows:
+    def test_window_present_in_both_smoothed_matrices(self):
+        r = _windowed(distance_windows=[F_O_WINDOW])
+        i, j, lo, hi = F_O_WINDOW
+        for bm in r.base_bms_for_config(0):
+            assert lo <= _lower(bm, i, j) <= _upper(bm, i, j) <= hi
+
+    def test_window_order_of_atoms_does_not_matter(self):
+        forward = _windowed(distance_windows=[F_O_WINDOW])
+        backward = _windowed(distance_windows=[(4, 0, 2.6, 3.0)])
+        for a, b in zip(forward.base_bms_for_config(0), backward.base_bms_for_config(0)):
+            np.testing.assert_array_equal(a, b)
+
+    def test_windows_stack_with_the_catalyst_leash(self):
+        leashed = _windowed(catalyst_bias=1.0, catalyst_atoms=[4], tether_anchor=4)
+        both = _windowed(catalyst_bias=1.0, catalyst_atoms=[4], tether_anchor=4,
+                         distance_windows=[(1, 5, 2.0, 2.5)])
+        ((anchor, target),) = both._tether_configs()[0]
+        radius = Reaction._LEASH_R_NEAR
+        for plain_bm, bm in zip(leashed.base_bms_for_config(0), both.base_bms_for_config(0)):
+            assert _upper(plain_bm, anchor, target) <= radius
+            assert _upper(bm, anchor, target) <= radius
+            assert 2.0 <= _lower(bm, 1, 5) <= _upper(bm, 1, 5) <= 2.5
+
+    def test_windows_apply_to_every_tether_config(self):
+        r = _windowed(catalyst_bias=0.5, catalyst_atoms=[4], tether_anchor=[4, 5],
+                      distance_windows=[F_O_WINDOW])
+        assert r.n_tether_configs == 2
+        i, j, lo, hi = F_O_WINDOW
+        for config_idx in range(2):
+            for bm in r.base_bms_for_config(config_idx):
+                assert lo <= _lower(bm, i, j) <= _upper(bm, i, j) <= hi
+
+    def test_lower_only_window_keeps_the_existing_upper_bound(self):
+        plain = _windowed()
+        r = _windowed(distance_windows=[(0, 4, 3.5, None)])
+        for plain_bm, bm in zip(plain.base_bms_for_config(0), r.base_bms_for_config(0)):
+            assert _lower(bm, 0, 4) >= 3.5
+            assert _upper(bm, 0, 4) == _upper(plain_bm, 0, 4)
+
+    def test_infeasible_window_is_refused_by_name(self):
+        # F1...O within 2.1 A but F1...H6 at least 5 A: O-H is ~1 A, so the
+        # triangle inequality cannot hold. The second window is the one to blame.
+        with pytest.raises(ValueError, match=r"\(0, 5, 5\.0, 5\.5\)"):
+            _windowed(distance_windows=[(0, 4, 2.0, 2.1), (0, 5, 5.0, 5.5)])
+
+    @pytest.mark.parametrize("window", [
+        (0, 0, 1.0, 2.0),       # same atom
+        (0, 7, 1.0, 2.0),       # out of range
+        (-1, 2, 1.0, 2.0),      # negative index
+        (0, 4, 3.0, 2.0),       # lower above upper
+        (0, 4, -1.0, 2.0),      # negative lower
+        (0, 4, 1.0, float("inf")),
+    ])
+    def test_malformed_window_is_refused(self, window):
+        with pytest.raises(ValueError, match="distance_windows"):
+            _windowed(distance_windows=[window])
+
+    def test_no_windows_leave_the_base_matrices_untouched(self):
+        for windows in (None, []):
+            r = _windowed(distance_windows=windows)
+            reac_bm, prod_bm = r.base_bms_for_config(0)
+            assert reac_bm is r.reactant_base_bm
+            assert prod_bm is r.product_base_bm
+            assert r.n_tether_configs == 1
+
+    def test_no_windows_leave_the_leashed_matrices_unchanged(self):
+        default = _windowed(catalyst_bias=0.5, catalyst_atoms=[4], tether_anchor=4)
+        empty = _windowed(catalyst_bias=0.5, catalyst_atoms=[4], tether_anchor=4,
+                          distance_windows=[])
+        for a, b in zip(default.base_bms_for_config(0), empty.base_bms_for_config(0)):
+            np.testing.assert_array_equal(a, b)
+
+    def test_embedded_pairs_satisfy_the_windows(self):
+        r = _windowed(distance_windows=[F_O_WINDOW])
+        generate_initial_conformers(r)
+        i, j, lo, hi = F_O_WINDOW
+        assert r.all_conformers
+        tol = 0.15
+        for record in r.all_conformers:
+            for coords in (record["reactant_coords"], record["product_coords"]):
+                d = float(np.linalg.norm(coords[i] - coords[j]))
+                assert lo - tol <= d <= hi + tol

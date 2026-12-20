@@ -21,7 +21,7 @@ Typical usage::
     product_xyz  = best["product_coords"]
 """
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from rdkit import Chem, DistanceGeometry
@@ -37,6 +37,10 @@ from sparta.stereochemistry import (
     tetrahedral_stereo_references,
 )
 from sparta.stereochemistry.constraints import AtropisomerAxes, _atom_index_for_map
+
+# (i, j, lower, upper): a pairwise distance window in Å, by atom index.
+# upper=None keeps the pair's existing upper bound (a lower-bound-only window).
+DistanceWindow = Tuple[int, int, float, Optional[float]]
 
 
 class Reaction:
@@ -152,6 +156,15 @@ class Reaction:
         ``reactant_atropisomer_refs`` / ``product_atropisomer_refs`` take the
         declared sign. An unlabelled (``None``) axis gets no reference and is
         not checked. Each axis must exist as the same single bond on both sides.
+    distance_windows : list of (int, int, float, float), optional
+        Pairwise distance windows ``(i, j, lower, upper)`` in Å, by atom index
+        (atom-map number − 1, as for ``catalyst_atoms``); ``upper=None`` keeps
+        the pair's existing upper bound. Each window replaces the pair's bounds in both the reactant and the product base bounds
+        matrices before triangle smoothing, so every embed is drawn with
+        ``lower <= d(i, j) <= upper``. Windows stack with the catalyst leash and
+        are written into every tether configuration. A set of windows that
+        smoothing cannot satisfy raises ``ValueError`` naming the first window
+        that makes the matrices infeasible.
     """
 
     def __init__(
@@ -180,6 +193,7 @@ class Reaction:
         stereo_debug: bool = False,
         n_workers: int = 1,
         atropisomer_axes: Optional[AtropisomerAxes] = None,
+        distance_windows: Optional[Sequence[DistanceWindow]] = None,
     ) -> None:
         self.reactant_smiles = reactant_smiles
         self.product_smiles = product_smiles
@@ -318,16 +332,17 @@ class Reaction:
             list(f) for f in rdmolops.GetMolFrags(self.product_mol)
         ]
 
-        # ── Optional catalyst leash ───────────────────────────────────────
-        # When a bias is requested, build one or more tether configurations and
-        # precompute the matching leashed base bounds matrices (one per config).
-        # Nothing below runs when catalyst_bias == 0.
+        # ── Optional catalyst leash and distance windows ──────────────────
+        # Both are written into per-tether-config base bounds matrices,
+        # precomputed once. Nothing below runs without a bias or windows.
         self.catalyst_bias: float = catalyst_bias
         self.catalyst_atoms = None
         self.tether_mode = tether_mode
         self.tether_anchor = None
-        self._leashed_reac_bms: List[np.ndarray] = []
-        self._leashed_prod_bms: List[np.ndarray] = []
+        self.distance_windows: List[DistanceWindow] = self._checked_windows(
+            distance_windows)
+        self._config_reac_bms: List[np.ndarray] = []
+        self._config_prod_bms: List[np.ndarray] = []
         if catalyst_bias > 0.0:
             if tether_mode not in ("center", "explore"):
                 raise ValueError(
@@ -342,8 +357,8 @@ class Reaction:
                 self.tether_anchor = None
             else:
                 self.tether_anchor = int(tether_anchor)
-            self._build_catalyst_leash(catalyst_bias)
-        self.n_tether_configs: int = max(1, len(self._leashed_reac_bms))
+        self._build_config_bounds()
+        self.n_tether_configs: int = max(1, len(self._config_reac_bms))
 
         # ── Rotation / translation flags ──────────────────────────────────
         self.rotation: bool = True if rotation is None else rotation
@@ -545,46 +560,104 @@ class Reaction:
                 configs.append(edges)
         return configs
 
-    def _build_catalyst_leash(self, bias: float) -> None:
+    def _checked_windows(
+        self, windows: Optional[Sequence[DistanceWindow]]
+    ) -> List[DistanceWindow]:
+        """Validate distance windows; return them as ``(i<j, j, lower, upper)``."""
+        n_atoms = self.reactant_mol.GetNumAtoms()
+        checked = []
+        for window in windows or ():
+            i, j, lower, upper = window
+            i, j, lower = int(i), int(j), float(lower)
+            upper = None if upper is None else float(upper)
+            if not (0 <= i < n_atoms and 0 <= j < n_atoms and i != j):
+                raise ValueError(
+                    f"distance_windows: window {tuple(window)} needs two different "
+                    f"atom indices in [0, {n_atoms})."
+                )
+            if not (np.isfinite(lower) and lower >= 0.0 and (
+                    upper is None or (np.isfinite(upper) and lower <= upper))):
+                raise ValueError(
+                    f"distance_windows: window {tuple(window)} must satisfy "
+                    "0 <= lower <= upper, both finite (upper may be None)."
+                )
+            checked.append((min(i, j), max(i, j), lower, upper))
+        return checked
+
+    @staticmethod
+    def _smoothed(bm: np.ndarray) -> bool:
+        """Triangle-smooth ``bm`` in place; False when it is infeasible."""
+        return bool(DistanceGeometry.DoTriangleSmoothing(bm))
+
+    def _build_config_bounds(self) -> None:
         """
-        Precompute one leashed, triangle-smoothed base bounds-matrix pair per
-        tether configuration, stored in ``_leashed_reac_bms`` /
-        ``_leashed_prod_bms``.
+        Precompute one triangle-smoothed base bounds-matrix pair per tether
+        configuration, stored in ``_config_reac_bms`` / ``_config_prod_bms``.
 
         Each configuration caps the distance between its catalyst atom(s) and the
-        reaction center at the bias-derived radius.  ``base_bms_for_config`` hands
-        these out per embedding batch, and ``generate_initial_conformers`` cycles
-        through all of them, so 'explore' samples the configured poses.
+        reaction center at the bias-derived radius, then writes every distance
+        window into the pair's bounds. Without a leash, a single configuration
+        carries the windows alone. ``base_bms_for_config`` hands these out per
+        embedding batch, and ``generate_initial_conformers`` cycles through all
+        of them, so 'explore' samples the configured poses.
         """
-        configs = self._tether_configs()
-        if not configs:
+        bias = self.catalyst_bias
+        configs = self._tether_configs() if bias > 0.0 else []
+        if not configs and not self.distance_windows:
             return
         radius = self._LEASH_R_FAR - bias * (self._LEASH_R_FAR - self._LEASH_R_NEAR)
-        for cfg in configs:
-            reac_bm = self.reactant_base_bm.copy()
-            prod_bm = self.product_base_bm.copy()
+        for cfg in configs or [[]]:
+            leashed = [self.reactant_base_bm.copy(), self.product_base_bm.copy()]
             for anchor, target in cfg:
                 a, b = min(anchor, target), max(anchor, target)
-                reac_bm[a, b] = min(reac_bm[a, b], radius)
-                prod_bm[a, b] = min(prod_bm[a, b], radius)
-            if not (DistanceGeometry.DoTriangleSmoothing(reac_bm)
-                    and DistanceGeometry.DoTriangleSmoothing(prod_bm)):
+                for bm in leashed:
+                    bm[a, b] = min(bm[a, b], radius)
+            if cfg and not all(self._smoothed(bm.copy()) for bm in leashed):
                 raise ValueError(
                     f"catalyst_bias={bias} gives leash radius {radius:.2f} Å, which is "
                     f"geometrically infeasible; reduce catalyst_bias."
                 )
-            self._leashed_reac_bms.append(reac_bm)
-            self._leashed_prod_bms.append(prod_bm)
+            bms = self._with_windows(leashed, self.distance_windows)
+            if not all(self._smoothed(bm) for bm in bms):
+                raise ValueError(self._infeasible_window_message(leashed))
+            self._config_reac_bms.append(bms[0])
+            self._config_prod_bms.append(bms[1])
+
+    @staticmethod
+    def _with_windows(
+        bms: List[np.ndarray], windows: Sequence[DistanceWindow]
+    ) -> List[np.ndarray]:
+        """Copies of ``bms`` with each window's bounds written in (RDKit layout)."""
+        out = [bm.copy() for bm in bms]
+        for i, j, lower, upper in windows:
+            for bm in out:
+                if upper is not None:
+                    bm[i, j] = upper
+                bm[j, i] = lower
+        return out
+
+    def _infeasible_window_message(self, leashed: List[np.ndarray]) -> str:
+        """Name the first window whose addition makes smoothing fail."""
+        for k, window in enumerate(self.distance_windows):
+            bms = self._with_windows(leashed, self.distance_windows[: k + 1])
+            if not all(self._smoothed(bm) for bm in bms):
+                break
+        i, j, _, _ = window
+        return (
+            f"distance_windows: window {window} (atom maps {i + 1}-{j + 1}) makes "
+            "the bounds matrices geometrically infeasible together with the "
+            "molecule's bonds, the catalyst leash and the windows before it."
+        )
 
     def base_bms_for_config(self, config_idx: int) -> Tuple[np.ndarray, np.ndarray]:
         """
         Base (reactant, product) bounds matrices for tether configuration
-        ``config_idx`` — the precomputed leashed pair when a catalyst leash is
-        active, else the plain base matrices (``catalyst_bias == 0``).
+        ``config_idx`` — the precomputed pair when a catalyst leash or distance
+        windows are active, else the plain base matrices.
         """
-        if not self._leashed_reac_bms:
+        if not self._config_reac_bms:
             return self.reactant_base_bm, self.product_base_bm
-        return self._leashed_reac_bms[config_idx], self._leashed_prod_bms[config_idx]
+        return self._config_reac_bms[config_idx], self._config_prod_bms[config_idx]
 
     # ── Public API ────────────────────────────────────────────────────────
 
